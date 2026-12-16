@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log2。
+ * 简单鹤音形挂载 3.8-log3。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -227,7 +227,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log2 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log3 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -1357,7 +1357,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " 画面=" + (p == null ? "无" : p.code + "/" + p.shown.length + "格")
                     + " 布防前=" + spaceArmed);
         }
-        if (isAsrActive()) return;
+        // 豆包静态字段 isAsrInput 用过语音后会滞留 true 数分钟（日志 21:12:45~21:13:22 asr=true），
+        // 若单凭它禁用空格替换，这段时间打字空格全部上屏豆包首选。
+        // 只有“确实在语音输入”才让位：标志 true 且最近输入不是双拼字母串（或快照太旧）。
+        if (isAsrActive() && !isTypingPinyinNow()) {
+            if (cfgDebug) HeLog.f("SPACEDIAG", "asr=true 且非拼音输入，跳过布防 实际输入=["
+                    + lastComposing + "] 快照码=" + (lastPaint != null ? lastPaint.code : "-"));
+            return;
+        }
         if (lastMode != MODE_DOUBLE_SPELL) return;
         Paint paint = lastPaint;
         if (paint == null || paint.shown.length == 0) return;
@@ -1394,6 +1401,29 @@ public final class HeEntry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * 编码串规范化：去空格/单引号（豆包 1.5.10 起实际输入形如 "is f p"，快照编码是 "isfp"），
+     * 转小写后用于比较。
+     */
+    private static String normalizeCode(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\'' || c == '\u2019' || c == ' ' || c == '\u00a0' || c == '\t') continue;
+            sb.append(Character.toLowerCase(c));
+        }
+        return sb.toString();
+    }
+
+    /** 当前实际输入是不是双拼字母串（语音输入时会是中文/空，不会通过）。 */
+    private static boolean isTypingPinyinNow() {
+        long now = System.currentTimeMillis();
+        if (composingAt <= 0 || now - composingAt > 2000L) return false;
+        String cur = normalizeCode(lastComposing);
+        return !cur.isEmpty() && isTypingCode(cur);
     }
 
     // =====================================================================
@@ -1501,8 +1531,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (cfgClickFix && target != null && !target.isEmpty() && now - clickAt <= cfgClickTtlMs) {
             return false;
         }
-        String comp = lastComposing == null ? "" : lastComposing.trim().toLowerCase().replace("'", "");
-        String snap = paint.code == null ? "" : paint.code.trim().toLowerCase().replace("'", "");
+        String comp = normalizeCode(lastComposing);
+        String snap = normalizeCode(paint.code);
         if (!comp.isEmpty() && !comp.equals(snap)) return false;
         return true;
     }
@@ -1578,9 +1608,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (comp == null || comp.isEmpty()) return false;
         long at = composingAt;
         if (at <= 0 || now - at > cfgStaleGuardMs) return false;
-        String cur = comp.trim().toLowerCase().replace("'", "");
+        String cur = normalizeCode(comp);
         if (cur.isEmpty() || !isTypingCode(cur)) return false;
-        String snap = paint.code.trim().toLowerCase().replace("'", "");
+        String snap = normalizeCode(paint.code);
         return !cur.equals(snap);
     }
 
