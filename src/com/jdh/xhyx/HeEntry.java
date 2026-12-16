@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log7（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log8（xhyx：完整版方案 + flypy 官方手机码表）。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -233,7 +233,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log7 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log8 xhyx | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -260,6 +260,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
             hookCandidateTouch(keyboard);
+            hookEmojiView(keyboard);
             initAsrFlag(keyboard);
             HeLog.f("INIT", "Hook 安装完成");
         } catch (Throwable t) {
@@ -774,6 +775,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " 来源overall=" + joinInt(args, 9, 14)
                     + " 来源flag=" + joinInt(args, ARG_TYPES, 14)
                     + " 原词=" + joinList(words, 14)
+                    + " aux3=" + joinText(args, ARG_AUX_1, 12)
+                    + " aux4=" + joinText(args, ARG_AUX_2, 12)
+                    + " aux5=" + joinText(args, ARG_AUX_3, 12)
                     + " 显示=" + joinList(shown, 14));
             HeLog.f("SNAP", "编码=" + code + " 精确=" + exact + " 模式=" + lastMode
                     + " 简单鹤" + own + "格=" + joinList(mine, 8)
@@ -824,6 +828,17 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     /** 调试：把 args[idx] 里的 int[] 前 n 项拼成字符串。 */
+    private static String joinText(Object[] args, int idx, int n) {
+        if (args == null || args.length <= idx || !(args[idx] instanceof String[])) return "-";
+        String[] a = (String[]) args[idx];
+        StringBuilder sb = new StringBuilder("[");
+        int m = Math.min(a.length, n);
+        for (int i = 0; i < m; i++) { if (i > 0) sb.append('|'); sb.append(a[i] == null ? "∅" : a[i]); }
+        if (a.length > m) sb.append("|…+").append(a.length - m);
+        sb.append(']');
+        return sb.toString();
+    }
+
     private static String joinInt(Object[] args, int idx, int n) {
         if (args == null || args.length <= idx || !(args[idx] instanceof int[])) return "-";
         int[] a = (int[]) args[idx];
@@ -970,6 +985,26 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // 点击：记下"被点那一格显示的是什么"
     // =====================================================================
 
+    /** 表情包入口（kind=2 表情图）点击最终走 showEmojiView(true, keyword, "cand")，打日志确认。 */
+    private static void hookEmojiView(Class<?> keyboard) {
+        try {
+            XposedBridge.hookAllMethods(keyboard, "showEmojiView", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object[] a = param.args;
+                        HeLog.f("EMOJI", "showEmojiView(" + (a.length > 0 ? a[0] : "-")
+                                + ", [" + (a.length > 1 ? a[1] : "-") + "], ["
+                                + (a.length > 2 ? a[2] : "-") + "])");
+                    } catch (Throwable ignored) {}
+                }
+            });
+            HeLog.f("INIT", "showEmojiView Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "showEmojiView hook 失败: " + t);
+        }
+    }
+
     private static void hookCandidateTouch(Class<?> keyboard) {
         // 1.5.8 的 onCandidateBarItemButtonUp 末尾多了 Runnable 参数（11 参），
         // 1.5.7 是 10 参。按名字 hook 所有重载，避免写死签名导致漏挂。
@@ -1032,7 +1067,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int overall = args.length > 2 && args[2] instanceof Integer ? (Integer) args[2] : -99;
             String origText = args.length > 4 && args[4] instanceof String ? (String) args[4] : "";
             String commitText = args.length > 6 && args[6] instanceof String ? (String) args[6] : "";
-            HeLog.f("TAP", "编码=" + code + " 格" + index
+            HeLog.f("TAP", "argc=" + args.length + " 编码=" + code + " 格" + index
                     + " kind=" + kind + " overall=" + overall
                     + " 显示=[" + engineWord + "] 原文=[" + origText + "] commit=[" + commitText + "]"
                     + " 按住=" + (held < 0 ? "DOWN未捕获" : held + "ms")
