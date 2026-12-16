@@ -8,6 +8,15 @@
 - **修复候选栏功能键（手写找字）图标与文字错位、白框串位**：同步渲染类型数组 `args[7]` 与首选高亮标志 `args[10]`，手图标、功能键文字、白框三者对齐。
 - 三个版本签名不变（`c98b2032…`），可互相覆盖安装。
 
+### 日志版（资产名带 `-log`）
+
+- **日志默认全开**（`debug=1` 内置），不用改 `jdh_config`；记录候选快照、点击、上屏、空格替换、失效原因等。适合反馈"候选与上屏不一致"类 bug。
+- 同时写入两处，均为**每日一清**（旧的 `jdh_he*.log` 自动删除）：
+  - `/storage/emulated/0/Download/jdh_he_日期.log`（Android 10+ 通过 MediaStore 写入，无需存储权限）
+  - `/storage/emulated/0/Android/data/com.bytedance.android.doubaoime/files/jdh_he_日期.log`
+- **无 root 可用**：NPatch 内置或普通 LSPosed 安装均可写入（写的是豆包自己的目录）。
+- 日志含 1500 字以内的事件信息；反馈时把当天对应的 `jdh_he_日期.log` 发出即可。
+
 ---
 
 
