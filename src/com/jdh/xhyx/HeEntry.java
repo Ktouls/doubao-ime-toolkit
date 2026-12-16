@@ -1594,18 +1594,29 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (first == null || first.isEmpty() || first.equals(origin)) return;
             if (snapshotStale(paint, now)) return;
             boolean fallback = false;
+            boolean punctFix = false;
             if (!armFresh) {
                 // 布防没触发（例如 commitForSpace 被别的路径绕过、isAsrInput 状态异常等）也要能纠正：
                 // 这次提交的原文正好是豆包引擎首选，而候选栏第 1 格显示的是简单鹤的词，
                 // 且距最近快照很近、输入串与快照编码一致 → 按“空格/首选上屏”处理。
                 fallback = shouldFallbackSpaceCommit(paint, origin, now);
+                if (!fallback) {
+                    // 非空格的首选上屏：如点逗号等标点时，豆包会先 executeCommit(引擎首选)
+                    // 再 executeCommit("，")。候选栏第 1 格已被本模块换成简单鹤首选，这里把
+                    // “引擎首选”同步成画面显示的首选，避免显示「简单」却上屏「觉得」。
+                    punctFix = shouldFirstCommitFix(paint, origin, now);
+                }
             }
-            if (!armFresh && !fallback) return;
+            if (!armFresh && !fallback && !punctFix) return;
             if (!shouldSpaceReplace(origin, paint.engineFirst, paint.code)) return;
             args[0] = first;
             if (cfgDebug) {
-                HeLog.f("SPACEPUT", "编码=" + paint.code + (fallback ? " 空格(executeCommit兜底)" : " 空格(executeCommit)")
-                        + " " + origin + " -> " + first);
+                if (punctFix) {
+                    HeLog.f("FIRSTFIX", "编码=" + paint.code + " 首选对齐 " + origin + " -> " + first);
+                } else {
+                    HeLog.f("SPACEPUT", "编码=" + paint.code + (fallback ? " 空格(executeCommit兜底)" : " 空格(executeCommit)")
+                            + " " + origin + " -> " + first);
+                }
             }
         } finally {
             if (cfgDebug) {
@@ -1619,18 +1630,29 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     /**
-     * 兜底判定：executeCommit 的原文等于快照里豆包引擎首选、但画面第 1 格是别的词。
-     * 只认最近 1500ms 内、输入串与快照编码一致、且没有待处理点击的场景，避免乱替换。
+     * 空格兜底判定：必须刚按过空格（armSpace 被调过）；其余条件与通用首选上屏判定一致。
      */
     private static boolean shouldFallbackSpaceCommit(Paint paint, String origin, long now) {
-        if (paint == null || paint.shown.length == 0) return false;
-        if (paint.engineFirst == null || paint.engineFirst.isEmpty()) return false;
-        if (!origin.equals(paint.engineFirst)) return false;
-        if (now - snapshotAt > 1500L) return false;
         // 必须刚按过空格（armSpace 被调过）；回车提交原文（mua→mua）不走空格替换
         if (lastArmAt <= 0 || now - lastArmAt > 800L) return false;
+        return shouldFirstCommitFix(paint, origin, now);
+    }
+
+    /**
+     * 通用首选上屏判定：executeCommit 的原文正好等于快照里豆包引擎首选、但画面第 1 格
+     * 显示的是别的词（简单鹤首选）时，允许把提交文本换成画面首选。
+     * 只认最近 1500ms 内、输入串与快照编码一致、且没有点击候选的场景，避免乱替换。
+     */
+    private static boolean shouldFirstCommitFix(Paint paint, String origin, long now) {
+        if (paint == null || paint.shown.length == 0) return false;
+        if (paint.engineFirst == null || paint.engineFirst.isEmpty()) return false;
+        String trimmed = origin.trim();
+        if (!origin.equals(paint.engineFirst) && !trimmed.equals(paint.engineFirst)) return false;
+        String first = paint.first();
+        if (first == null || first.isEmpty() || first.equals(origin)) return false;
+        if (now - snapshotAt > 1500L) return false;
         // 点候选触发的上屏（哪怕点的是豆包自带格、显示与引擎一致而没记录 clickTarget），
-        // 绝不能按空格替换，否则会把用户点的「抱抱」换成简单鹤「宝宝」。
+        // 绝不能按空格/首选替换，否则会把用户点的「抱抱」换成简单鹤「宝宝」。
         if (lastTapAt > 0 && now - lastTapAt <= 800L) return false;
         String target = clickTarget;
         if (cfgClickFix && target != null && !target.isEmpty() && now - clickAt <= cfgClickTtlMs) {
