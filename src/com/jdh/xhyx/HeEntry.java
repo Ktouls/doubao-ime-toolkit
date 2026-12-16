@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log3（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log4（xhyx：完整版方案 + flypy 官方手机码表）。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -227,7 +227,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log3 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log4 xhyx | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -1357,17 +1357,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " 画面=" + (p == null ? "无" : p.code + "/" + p.shown.length + "格")
                     + " 布防前=" + spaceArmed);
         }
-        // 豆包静态字段 isAsrInput 用过语音后会滞留 true 数分钟（日志 21:12:45~21:13:22 asr=true），
-        // 若单凭它禁用空格替换，这段时间打字空格全部上屏豆包首选。
-        // 只有“确实在语音输入”才让位：标志 true 且最近输入不是双拼字母串（或快照太旧）。
-        if (isAsrActive() && !isTypingPinyinNow()) {
-            if (cfgDebug) HeLog.f("SPACEDIAG", "asr=true 且非拼音输入，跳过布防 实际输入=["
-                    + lastComposing + "] 快照码=" + (lastPaint != null ? lastPaint.code : "-"));
-            return;
-        }
         if (lastMode != MODE_DOUBLE_SPELL) return;
         Paint paint = lastPaint;
         if (paint == null || paint.shown.length == 0) return;
+        // 豆包静态字段 isAsrInput 用过语音后会滞留 true 数分钟（日志 21:12:45~21:13:22 asr=true），
+        // 不能单凭它禁用空格替换。只有实际输入与快照编码不符（语音输入时实际输入是中文/空）才让位。
+        if (isAsrActive()) {
+            String cur = normalizeCode(lastComposing);
+            String snap = normalizeCode(paint.code);
+            if (cur.isEmpty() || !cur.equals(snap)) {
+                if (cfgDebug) HeLog.f("SPACEDIAG", "asr=true 且输入与快照不符，跳过布防 实际输入=["
+                        + lastComposing + "] 快照码=" + paint.code);
+                return;
+            }
+        }
         if (cfgDebug) {
             long now = System.currentTimeMillis();
             HeLog.f("SPACEDIAG", "快照码=" + paint.code + " 快照龄=" + (snapshotAt > 0 ? now - snapshotAt : -1)
@@ -1418,13 +1421,6 @@ public final class HeEntry implements IXposedHookLoadPackage {
         return sb.toString();
     }
 
-    /** 当前实际输入是不是双拼字母串（语音输入时会是中文/空，不会通过）。 */
-    private static boolean isTypingPinyinNow() {
-        long now = System.currentTimeMillis();
-        if (composingAt <= 0 || now - composingAt > 2000L) return false;
-        String cur = normalizeCode(lastComposing);
-        return !cur.isEmpty() && isTypingCode(cur);
-    }
 
     // =====================================================================
     // DoCommit：Java 侧记账 + 空格替换
