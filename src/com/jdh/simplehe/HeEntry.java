@@ -233,6 +233,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile String barCode = "";
     private static volatile String[] barWords;
     private static volatile Method playKeyClickMethod;
+    /** 覆盖键当前配色（跟豆包 skin 深浅色）。 */
+    private static volatile int overlayBgColor = 0xFFFFFFFF;
+    private static volatile int overlayPressedColor = 0xFFBDC2C8;
+    private static volatile int overlayTextColor = 0xFF000000;
 
     /** 分段选词态：点击候选后若未上屏且剩余编码缩短，说明豆包正处于长句/分段选词，后续尾段交还豆包。 */
     private static volatile int lastSnapshotCodeLen;
@@ -1424,6 +1428,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int bw = Math.max(48, (int) (kw * 0.0967));
             layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546), cy, bw, bh);
             layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw, bh);
+            updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
             if (uiHandler != null) {
@@ -1462,12 +1467,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         android.widget.TextView tv = new android.widget.TextView(ctx);
         tv.setText(text);
         tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
-        tv.setTextColor(0xFFFFFFFF);
+        tv.setTextColor(overlayTextColor);
         tv.setGravity(android.view.Gravity.CENTER);
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
         bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
         bg.setCornerRadius(14f);
-        bg.setColor(0xE6FF6A00);
+        bg.setColor(overlayBgColor);
         tv.setBackground(bg);
         tv.setClickable(true);
         tv.setFocusable(false);
@@ -1481,8 +1486,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
             @Override
             public boolean onTouch(android.view.View v, android.view.MotionEvent ev) {
                 try {
-                    if (ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
-                        playKeyFeedback();
+                    if (ev != null) {
+                        int act = ev.getActionMasked();
+                        if (act == android.view.MotionEvent.ACTION_DOWN) {
+                            setOverlayPressed(v, true);
+                            playKeyFeedback();
+                        } else if (act == android.view.MotionEvent.ACTION_UP
+                                || act == android.view.MotionEvent.ACTION_CANCEL) {
+                            setOverlayPressed(v, false);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -1490,6 +1502,52 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         });
         return tv;
+    }
+
+    /**
+     * 跟豆包原生 skin 配色（assets/skin/default/values/colors.xml 与 dark_colors.xml）：
+     * keybutton_bk 浅色 #FFFFFFFF；深色 rgba(255,255,255,0.28) 叠在 keyboard default_bk #3D3D3D
+     * 上合成不透明 #FF737373（直接画原色会把底下的原键再叠一层变亮，所以用合成后的实色）。
+     * keybutton_pushed_bk 浅色 #FFBDC2C8；深色 rgba(255,255,255,0.08) 叠 #3D3D3D = #FF4D4D4D。
+     * keybutton_text 浅色 #FF000000；深色 rgba(255,255,255,0.95) 叠 #737373 = #FFF8F8F8。
+     */
+    private static void updateOverlayStyle(android.view.View kb) {
+        boolean dark = false;
+        try {
+            int mode = kb.getContext().getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            dark = (mode == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        } catch (Throwable ignored) {
+        }
+        overlayBgColor = dark ? 0xFF737373 : 0xFFFFFFFF;
+        overlayPressedColor = dark ? 0xFF4D4D4D : 0xFFBDC2C8;
+        overlayTextColor = dark ? 0xFFF8F8F8 : 0xFF000000;
+        for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
+            if (v == null) continue;
+            try {
+                if (v instanceof android.widget.TextView) {
+                    ((android.widget.TextView) v).setTextColor(overlayTextColor);
+                }
+                android.graphics.drawable.Drawable bg = v.getBackground();
+                if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                    ((android.graphics.drawable.GradientDrawable) bg)
+                            .setColor(v.isPressed() ? overlayPressedColor : overlayBgColor);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void setOverlayPressed(android.view.View v, boolean pressed) {
+        try {
+            if (v == null) return;
+            android.graphics.drawable.Drawable bg = v.getBackground();
+            if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                ((android.graphics.drawable.GradientDrawable) bg)
+                        .setColor(pressed ? overlayPressedColor : overlayBgColor);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 复用豆包自己的按键反馈：KeyboardJni.PlayKeyClick(KeySound.KEYBOARD=2, KeyVibrate.STANDARD=1)，
