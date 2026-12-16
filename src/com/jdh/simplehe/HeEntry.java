@@ -1264,6 +1264,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     hideOverlay();
                 }
             });
+            XposedBridge.hookAllMethods(kv, "onSizeChanged", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!overlaySuppressed && overlayShownCount >= 2) {
+                        requestOverlayUpdate(overlayShownCount);
+                    }
+                }
+            });
             HeLog.f("INIT", "触摸/覆盖键 Hook 已安装");
         } catch (Throwable t) {
             HeLog.f("ERR", "触摸探测 Hook 失败: " + t);
@@ -1315,7 +1323,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     return;
                 }
                 if (overlayShownCount >= 2 && uiHandler != null) {
-                    uiHandler.postDelayed(this, 300);
+                    // 顺便每 300ms 重新贴一次（键盘高度/大小调节后自动跟上）
+                    applyOverlayNow();
                 }
             } catch (Throwable ignored) {
             }
@@ -1366,13 +1375,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
             int kw = kb.getWidth(), kh = kb.getHeight();
             if (kw <= 0 || kh <= 0) return;
-            // 坐标来自截图实测（KeyboardView 1200x858）：
-            // 逗号键 x≈251..360、中英键「双/英」x≈822..934，纵向 2261..2393（屏幕坐标，键盘顶 1560）。
-            // 覆盖键做得和键一样大（含圆角略加 1px），避免点到露出的底层键。
-            int bw = Math.max(48, (int) (kw * 0.094));
-            int bh = Math.max(48, (int) (kh * 0.158));
-            layoutOverlay(overlayBtn2, kb, 0.2546, 0.8939, bw, bh);
-            layoutOverlay(overlayBtn3, kb, 0.7317, 0.8939, bw, bh);
+            // 底排键位置随「键盘高度」设置线性变化（实测 KeyboardView 高度 h=858 与 h=1313）：
+            //   底排顶 = 0.745*h + 56，底 = h - 20（KeyboardView 内坐标）。
+            // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
+            int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
+            int rowBottom = kh - 20 + 3;
+            int bh = Math.max(48, rowBottom - rowTop);
+            int cy = rowTop + bh / 2;
+            int bw = Math.max(48, (int) (kw * 0.0967));
+            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546), cy, bw, bh);
+            layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw, bh);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
             if (uiHandler != null) {
@@ -1384,18 +1396,26 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void layoutOverlay(android.view.View btn, android.view.View kb,
-                                      double fx, double fy, int bw, int bh) {
+    private static void layoutOverlayPx(android.view.View btn, android.view.View kb,
+                                        int cxLocal, int cyLocal, int bw, int bh) {
         android.view.ViewGroup.LayoutParams lp = btn.getLayoutParams();
         if (lp != null) {
             lp.width = bw;
             lp.height = bh;
             btn.setLayoutParams(lp);
         }
-        int cx = (int) (kb.getLeft() + kb.getWidth() * fx);
-        int cy = (int) (kb.getTop() + kb.getHeight() * fy);
+        int cx = kb.getLeft() + cxLocal;
+        int cy = kb.getTop() + cyLocal;
         btn.setX(cx - bw / 2f);
         btn.setY(cy - bh / 2f);
+        try {
+            android.graphics.drawable.Drawable bg = btn.getBackground();
+            if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                // 原键圆角约 16px（键高 143px）→ 按高度比例跟随缩放
+                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(bh * 0.112f);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static android.view.View makeOverlayButton(android.content.Context ctx, String text,
@@ -1407,7 +1427,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         tv.setGravity(android.view.Gravity.CENTER);
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
         bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(22f);
+        bg.setCornerRadius(14f);
         bg.setColor(0xE6FF6A00);
         tv.setBackground(bg);
         tv.setClickable(true);
