@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log9。
+ * 简单鹤音形挂载 3.8-log10。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -236,7 +236,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log9 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log10 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -822,7 +822,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             String word = words[j];
             if (word == null || word.isEmpty()) continue;
             // 只跟“简单鹤自己那几格”去重；豆包自己的重复项（如 表情图「😊mua」与普通「mua」文字相同、
-            // kind 不同）必须保留，否则 kind=2 的表情包入口会被当重复词删掉（3.8-log9 单版复现消失的原因）。
+            // kind 不同）必须保留，否则 kind=2 的表情包入口会被当重复词删掉（3.8-log10 单版复现消失的原因）。
             if (containsRange(buf, ownStart, ownStart + own, word)) continue;
             buf[total] = word;
             origIdx[total] = j;
@@ -1015,12 +1015,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
         int copyLen = Math.min(base, size);
 
+        // 候选 id（index）按“显示位置”顺序重排 0..size-1。
+        // 豆包 1.5.10 的原始 ids 里特殊项（表情图 kind=2、手写找字 kind=9）是 -1，
+        // 按物理位置复制会把 -1 带到普通候选上 → 点击回传 args[1]=-1，模块按索引取不到格、
+        // 豆包 native 也认不出 → 点了没反应（如 mua 的第一个普通 mua）。重排后
+        // args[1] 始终等于显示格号，与模块/豆包两侧的假设一致。
         int[] newIds = new int[size];
-        System.arraycopy(ids, 0, newIds, 0, copyLen);
-        if (size > base) {
-            int fillId = ids.length > 0 ? ids[seedIdx] : 0;
-            Arrays.fill(newIds, base, size, fillId);
-        }
+        for (int i = 0; i < size; i++) newIds[i] = i;
         args[ARG_IDS] = newIds;
 
         int[] newTypes = new int[size];
