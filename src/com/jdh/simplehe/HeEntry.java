@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log4。
+ * 简单鹤音形挂载 3.8-log5。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -198,6 +198,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile long composingAt;
     /** 最近一帧快照的时间，用于诊断"空格时快照有多旧"。 */
     private static volatile long snapshotAt;
+    /** 最近一次点候选的时间（任何点击，含点豆包自带格），用于区分"点击上屏"和"空格上屏"。 */
+    private static volatile long lastTapAt;
     /** 保护窗口：输入变化后多久内认为快照可能落后；0 表示关闭该保护。 */
     private static volatile long cfgStaleGuardMs = 100L;
 
@@ -227,7 +229,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log4 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log5 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -986,6 +988,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
      */
     private static void onCandidateUp(XC_MethodHook.MethodHookParam param) {
         spaceArmed = false;
+        lastTapAt = System.currentTimeMillis();
 
         Object[] args = param.args;
         if (args == null || args.length < 7) return;
@@ -1523,6 +1526,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (paint.engineFirst == null || paint.engineFirst.isEmpty()) return false;
         if (!origin.equals(paint.engineFirst)) return false;
         if (now - snapshotAt > 1500L) return false;
+        // 点候选触发的上屏（哪怕点的是豆包自带格、显示与引擎一致而没记录 clickTarget），
+        // 绝不能按空格替换，否则会把用户点的「抱抱」换成简单鹤「宝宝」。
+        if (lastTapAt > 0 && now - lastTapAt <= 800L) return false;
         String target = clickTarget;
         if (cfgClickFix && target != null && !target.isEmpty() && now - clickAt <= cfgClickTtlMs) {
             return false;
