@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log8（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log10（xhyx：完整版方案 + flypy 官方手机码表）。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -233,7 +233,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log8 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log10 xhyx | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -905,12 +905,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
         int copyLen = Math.min(base, size);
 
+        // 候选 id（index）按“显示位置”顺序重排 0..size-1。
+        // 豆包 1.5.10 的原始 ids 里特殊项（表情图 kind=2、手写找字 kind=9）是 -1，
+        // 按物理位置复制会把 -1 带到普通候选上 → 点击回传 args[1]=-1，模块按索引取不到格、
+        // 豆包 native 也认不出 → 点了没反应（如 mua 的第一个普通 mua）。重排后
+        // args[1] 始终等于显示格号，与模块/豆包两侧的假设一致。
         int[] newIds = new int[size];
-        System.arraycopy(ids, 0, newIds, 0, copyLen);
-        if (size > base) {
-            int fillId = ids.length > 0 ? ids[seedIdx] : 0;
-            Arrays.fill(newIds, base, size, fillId);
-        }
+        for (int i = 0; i < size; i++) newIds[i] = i;
         args[ARG_IDS] = newIds;
 
         int[] newTypes = new int[size];
