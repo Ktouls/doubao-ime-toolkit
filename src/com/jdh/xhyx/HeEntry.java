@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log5（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log6（xhyx：完整版方案 + flypy 官方手机码表）。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -200,6 +200,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile long snapshotAt;
     /** 最近一次点候选的时间（任何点击，含点豆包自带格），用于区分"点击上屏"和"空格上屏"。 */
     private static volatile long lastTapAt;
+    /** 最近一次 armSpace 请求时间（任何空格/回车外触发都记，用于兜底确认"确实按过空格键"）。 */
+    private static volatile long lastArmAt;
     /** 保护窗口：输入变化后多久内认为快照可能落后；0 表示关闭该保护。 */
     private static volatile long cfgStaleGuardMs = 100L;
 
@@ -229,7 +231,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log5 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log6 xhyx | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -1354,6 +1356,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     /** 空格上屏前布防：仅在双拼编码态、有画面快照时armed，避免误伤普通空格。 */
     private static void armSpace() {
+        lastArmAt = System.currentTimeMillis();
         if (cfgDebug) {
             Paint p = lastPaint;
             HeLog.f("ARM", "armSpace请求 asr=" + isAsrActive() + " mode=" + lastMode
@@ -1526,6 +1529,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (paint.engineFirst == null || paint.engineFirst.isEmpty()) return false;
         if (!origin.equals(paint.engineFirst)) return false;
         if (now - snapshotAt > 1500L) return false;
+        // 必须刚按过空格（armSpace 被调过）；回车提交原文（mua→mua）不走空格替换
+        if (lastArmAt <= 0 || now - lastArmAt > 800L) return false;
         // 点候选触发的上屏（哪怕点的是豆包自带格、显示与引擎一致而没记录 clickTarget），
         // 绝不能按空格替换，否则会把用户点的「抱抱」换成简单鹤「宝宝」。
         if (lastTapAt > 0 && now - lastTapAt <= 800L) return false;
