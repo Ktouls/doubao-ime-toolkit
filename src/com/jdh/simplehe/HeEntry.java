@@ -1670,8 +1670,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
-        // 字号按键盘高缩放（0.0636*h 再调大 10% → 0.06996*h）
-        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.06996f : 0f;
+        // 字号按键盘高缩放（0.06996*h 再调大 10% → 0.076956*h）
+        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.076956f : 0f;
         for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
             if (v == null) continue;
             try {
