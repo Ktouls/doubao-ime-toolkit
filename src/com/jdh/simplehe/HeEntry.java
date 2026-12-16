@@ -284,6 +284,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
             hookCandidateBar(keyboard);
             hookKeyEvents(keyboard);
+            hookMoreCandidatePanel(keyboard);
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
             hookCandidateTouch(keyboard);
@@ -296,6 +297,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         hookCommitText(lp.classLoader);
         hookKeyboardTouch(lp.classLoader);
+        hookImeLifecycle(lp.classLoader);
         installTypefaceCache(lp.classLoader);
     }
 
@@ -1193,6 +1195,43 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 展开候选栏（更多候选面板）时立刻隐藏覆盖键；收起后由新快照再决定显示。 */
+    private static void hookMoreCandidatePanel(Class<?> keyboard) {
+        try {
+            XposedBridge.hookAllMethods(keyboard, "notifyMoreCandidateSnapshot", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    hideOverlay();
+                }
+            });
+            HeLog.f("INIT", "更多候选面板 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "更多候选面板 Hook 失败: " + t);
+        }
+    }
+
+    /** 输入框切换/收起键盘等生命周期：立刻隐藏覆盖键（新输入框有候选时再由快照显示）。 */
+    private static void hookImeLifecycle(ClassLoader loader) {
+        try {
+            Class<?> ime = Class.forName("com.bytedance.android.doubaoime.ImeService", false, loader);
+            for (final String name : new String[]{"onStartInput", "onFinishInput",
+                    "onStartInputView", "onFinishInputView"}) {
+                try {
+                    XposedBridge.hookAllMethods(ime, name, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            hideOverlay();
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            HeLog.f("INIT", "输入法生命周期 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "输入法生命周期 Hook 失败: " + t);
+        }
+    }
+
     /** [feat] 记录 KeyboardView 实例与触摸坐标，并准备候选覆盖键。 */
     private static void hookKeyboardTouch(ClassLoader loader) {
         try {
@@ -1272,8 +1311,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     }
                 }
             });
-            HeLog.f("INIT", "触摸/覆盖键 Hook 已安装");
-        } catch (Throwable t) {
+            HeLog.f("INIT", "触摸/覆盖键 Hook 已安装");        } catch (Throwable t) {
             HeLog.f("ERR", "触摸探测 Hook 失败: " + t);
         }
     }
@@ -1432,10 +1470,6 @@ public final class HeEntry implements IXposedHookLoadPackage {
         tv.setBackground(bg);
         tv.setClickable(true);
         tv.setFocusable(false);
-        try {
-            tv.setElevation(20f);
-        } catch (Throwable ignored) {
-        }
         tv.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
             public void onClick(android.view.View v) {
