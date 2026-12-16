@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log。
+ * 简单鹤音形挂载 3.8-log2。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -230,7 +230,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log2 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -1451,6 +1451,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     /** 空格上屏前布防：仅在双拼编码态、有画面快照时armed，避免误伤普通空格。 */
     private static void armSpace() {
+        if (cfgDebug) {
+            Paint p = lastPaint;
+            HeLog.f("ARM", "armSpace请求 asr=" + isAsrActive() + " mode=" + lastMode
+                    + " 画面=" + (p == null ? "无" : p.code + "/" + p.shown.length + "格")
+                    + " 布防前=" + spaceArmed);
+        }
         if (isAsrActive()) return;
         if (lastMode != MODE_DOUBLE_SPELL) return;
         Paint paint = lastPaint;
@@ -1546,20 +1552,31 @@ public final class HeEntry implements IXposedHookLoadPackage {
         final String _logBefore = args[0].toString();
         final String _logCode = lastPaint != null ? lastPaint.code : "";
         try {
-        resetPartialSelection();
-        if (!cfgSpaceOverride || !spaceArmed) return;
-        spaceArmed = false;
-        long now = System.currentTimeMillis();
-        if (now - spaceAt > cfgSpaceTtlMs) return;
-        Paint paint = lastPaint;
-        if (paint == null || paint.shown.length == 0) return;
-        if (snapshotStale(paint, now)) return;
-        String first = paint.first();
-        if (first == null || first.isEmpty() || first.equals(origin)) return;
-        if (!shouldSpaceReplace(origin, paint.engineFirst, paint.code)) return;
-        args[0] = first;
-        if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格(executeCommit) " + origin + " -> " + first);
-
+            resetPartialSelection();
+            if (!cfgSpaceOverride) return;
+            long now = System.currentTimeMillis();
+            Paint paint = lastPaint;
+            if (paint == null || paint.shown.length == 0) return;
+            boolean armed = spaceArmed;
+            boolean armFresh = armed && (now - spaceAt <= cfgSpaceTtlMs);
+            if (armed) spaceArmed = false;
+            String first = paint.first();
+            if (first == null || first.isEmpty() || first.equals(origin)) return;
+            if (snapshotStale(paint, now)) return;
+            boolean fallback = false;
+            if (!armFresh) {
+                // 布防没触发（例如 commitForSpace 被别的路径绕过、isAsrInput 状态异常等）也要能纠正：
+                // 这次提交的原文正好是豆包引擎首选，而候选栏第 1 格显示的是简单鹤的词，
+                // 且距最近快照很近、输入串与快照编码一致 → 按“空格/首选上屏”处理。
+                fallback = shouldFallbackSpaceCommit(paint, origin, now);
+            }
+            if (!armFresh && !fallback) return;
+            if (!shouldSpaceReplace(origin, paint.engineFirst, paint.code)) return;
+            args[0] = first;
+            if (cfgDebug) {
+                HeLog.f("SPACEPUT", "编码=" + paint.code + (fallback ? " 空格(executeCommit兜底)" : " 空格(executeCommit)")
+                        + " " + origin + " -> " + first);
+            }
         } finally {
             if (cfgDebug) {
                 Paint _p = lastPaint;
@@ -1569,6 +1586,25 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         + " 引擎首=[" + (_p != null ? _p.engineFirst : "") + "]");
             }
         }
+    }
+
+    /**
+     * 兜底判定：executeCommit 的原文等于快照里豆包引擎首选、但画面第 1 格是别的词。
+     * 只认最近 1500ms 内、输入串与快照编码一致、且没有待处理点击的场景，避免乱替换。
+     */
+    private static boolean shouldFallbackSpaceCommit(Paint paint, String origin, long now) {
+        if (paint == null || paint.shown.length == 0) return false;
+        if (paint.engineFirst == null || paint.engineFirst.isEmpty()) return false;
+        if (!origin.equals(paint.engineFirst)) return false;
+        if (now - snapshotAt > 1500L) return false;
+        String target = clickTarget;
+        if (cfgClickFix && target != null && !target.isEmpty() && now - clickAt <= cfgClickTtlMs) {
+            return false;
+        }
+        String comp = lastComposing == null ? "" : lastComposing.trim().toLowerCase().replace("'", "");
+        String snap = paint.code == null ? "" : paint.code.trim().toLowerCase().replace("'", "");
+        if (!comp.isEmpty() && !comp.equals(snap)) return false;
+        return true;
     }
 
     private static void onDoCommit(XC_MethodHook.MethodHookParam param) {
