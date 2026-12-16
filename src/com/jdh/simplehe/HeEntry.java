@@ -1714,7 +1714,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int bh = Math.max(44, fullH - 9);
             int bw2 = Math.max(44, Math.round(kw * 0.0917f));
             int bw3 = Math.max(44, Math.round(kw * 0.0942f));
-            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546), cy, bw2, bh);
+            // 2 键（逗号键）实机右移 2px 对齐原键中心（用户反馈偏左一点点）；3 键保持。
+            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546) + 2, cy, bw2, bh);
             layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw3, bh);
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
