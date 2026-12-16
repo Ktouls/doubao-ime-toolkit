@@ -229,6 +229,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static android.view.View overlayBtn3;
     private static volatile int overlayShownCount = -1;
     private static android.os.Handler uiHandler;
+    /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
+    private static volatile String barCode = "";
+    private static volatile String[] barWords;
 
     /** 分段选词态：点击候选后若未上屏且剩余编码缩短，说明豆包正处于长句/分段选词，后续尾段交还豆包。 */
     private static volatile int lastSnapshotCodeLen;
@@ -696,6 +699,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void onSnapshot(Object[] args) {
         snapshotAt = System.currentTimeMillis();
+        barCode = "";
+        barWords = null;
         if (args == null || args.length <= ARG_MODE) {
             resetPartialSelection();
             clearExact();
@@ -728,6 +733,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
             clearExact();
             return;
         }
+        // 无论本模块是否注入（长编码/分段/词库外都会放手），都记住候选栏真实内容，
+        // 供覆盖键「2/3」在纯豆包候选状态下也能选第 2/第 3 个。
+        barCode = code;
+        barWords = words.clone();
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
@@ -892,7 +901,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
         lastPaint = new Paint(code, shown, own, ownStart, engineFirst);
-        requestOverlayUpdate(shown.length);
+        barCode = code;
+        barWords = shown.clone();
+        syncOverlayState();
         if (cfgDebug) {
             HeLog.f("DIAG", "编码=" + code + " 来源kind=" + joinInt(args, ARG_RENDER_TYPE, 14)
                     + " 来源id=" + joinInt(args, ARG_IDS, 14)
@@ -1090,7 +1101,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
      */
     private static void clearExact() {
         lastPaint = null;
-        requestOverlayUpdate(0);
+        syncOverlayState();
         clickOrigin = "";
         clickTarget = "";
         spaceArmed = false;
@@ -1228,7 +1239,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     try {
                         android.view.View v = (android.view.View) param.thisObject;
                         if (v != null && (v.getVisibility() != android.view.View.VISIBLE || !v.isShown())) {
-                            requestOverlayUpdate(0);
+                            hideOverlay();
                         }
                     } catch (Throwable ignored) {
                     }
@@ -1241,7 +1252,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         if (param.args != null && param.args.length > 0
                                 && param.args[0] instanceof Integer
                                 && ((Integer) param.args[0]) != android.view.View.VISIBLE) {
-                            requestOverlayUpdate(0);
+                            hideOverlay();
                         }
                     } catch (Throwable ignored) {
                     }
@@ -1250,7 +1261,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(kv, "onDetachedFromWindow", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    requestOverlayUpdate(0);
+                    hideOverlay();
                 }
             });
             HeLog.f("INIT", "触摸/覆盖键 Hook 已安装");
@@ -1263,10 +1274,60 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // [feat] 候选覆盖键：输入态有候选时，在逗号键上盖「2」、中英键上盖「3」
     // =====================================================================
 
+    private static volatile boolean overlaySuppressed;
+
+    /** 提交/结束/键盘隐藏时调用：强制隐藏，直到下一次真正的候选快照再把覆盖键显示出来。 */
+    private static void hideOverlay() {
+        overlaySuppressed = true;
+        overlayShownCount = 0;
+        try {
+            if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            uiHandler.removeCallbacks(overlayWatchdog);
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    applyOverlayNow();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int desiredOverlayCount() {
+        if (overlaySuppressed) return 0;
+        Paint p = lastPaint;
+        if (p != null && p.shown != null) return p.shown.length;
+        String[] w = barWords;
+        return w != null ? w.length : 0;
+    }
+
+    private static void syncOverlayState() {
+        requestOverlayUpdate(desiredOverlayCount());
+    }
+
+    private static final Runnable overlayWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                int expect = desiredOverlayCount();
+                if (expect != overlayShownCount) {
+                    requestOverlayUpdate(expect);
+                    return;
+                }
+                if (overlayShownCount >= 2 && uiHandler != null) {
+                    uiHandler.postDelayed(this, 300);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
     private static void requestOverlayUpdate(int count) {
+        overlaySuppressed = false;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            uiHandler.removeCallbacks(overlayWatchdog);
             uiHandler.post(new Runnable() {
                 @Override
                 public void run() {
@@ -1282,6 +1343,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int count = overlayShownCount;
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
             if (kb == null) return;
+            if (overlaySuppressed) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
             if (!(vp instanceof android.view.ViewGroup)) return;
@@ -1289,6 +1351,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (count < 2) {
                 if (overlayBtn2 != null) overlayBtn2.setVisibility(android.view.View.GONE);
                 if (overlayBtn3 != null) overlayBtn3.setVisibility(android.view.View.GONE);
+                if (uiHandler != null) uiHandler.removeCallbacks(overlayWatchdog);
                 return;
             }
             if (overlayBtn2 == null) {
@@ -1304,14 +1367,18 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int kw = kb.getWidth(), kh = kb.getHeight();
             if (kw <= 0 || kh <= 0) return;
             // 坐标来自截图实测（KeyboardView 1200x858）：
-            // 逗号键中心 ≈(332,765)，中英键「双/英」中心 ≈(878,765)。
-            int bw2 = Math.max(40, (int) (kw * 0.058));
-            int bw3 = Math.max(48, (int) (kw * 0.083));
-            int bh = Math.max(48, (int) (kh * 0.15));
-            layoutOverlay(overlayBtn2, kb, 0.2767, 0.8916, bw2, bh);
-            layoutOverlay(overlayBtn3, kb, 0.7317, 0.8916, bw3, bh);
+            // 逗号键 x≈251..360、中英键「双/英」x≈822..934，纵向 2261..2393（屏幕坐标，键盘顶 1560）。
+            // 覆盖键做得和键一样大（含圆角略加 1px），避免点到露出的底层键。
+            int bw = Math.max(48, (int) (kw * 0.094));
+            int bh = Math.max(48, (int) (kh * 0.158));
+            layoutOverlay(overlayBtn2, kb, 0.2546, 0.8939, bw, bh);
+            layoutOverlay(overlayBtn3, kb, 0.7317, 0.8939, bw, bh);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
+            if (uiHandler != null) {
+                uiHandler.removeCallbacks(overlayWatchdog);
+                uiHandler.postDelayed(overlayWatchdog, 300);
+            }
         } catch (Throwable t) {
             HeLog.f("ERR", "覆盖按钮更新失败: " + t);
         }
@@ -1359,22 +1426,30 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static void chooseCandidateFromOverlay(int index) {
+        String[] list = null;
+        String code = null;
         Paint paint = lastPaint;
-        if (paint == null || index < 0 || index >= paint.shown.length) {
-            requestOverlayUpdate(0);
+        if (paint != null && paint.shown != null) {
+            list = paint.shown;
+            code = paint.code;
+        } else if (barWords != null) {
+            list = barWords;
+            code = barCode;
+        }
+        if (list == null || index < 0 || index >= list.length) {
+            hideOverlay();
             return;
         }
-        String word = paint.shown[index];
+        String word = list[index];
         if (word == null || word.isEmpty()) {
-            requestOverlayUpdate(0);
+            hideOverlay();
             return;
         }
         overlayShownCount = 0;
-        if (overlayBtn2 != null) overlayBtn2.setVisibility(android.view.View.GONE);
-        if (overlayBtn3 != null) overlayBtn3.setVisibility(android.view.View.GONE);
+        hideOverlay();
         if (cfgDebug) {
-            HeLog.f("OVERLAY", "点击覆盖键 index=" + index + " 码=" + paint.code
-                    + " 词=[" + word + "] 画面=" + joinList(paint.shown, 8));
+            HeLog.f("OVERLAY", "点击覆盖键 index=" + index + " 码=" + code
+                    + " 词=[" + word + "] 画面=" + joinList(list, 8));
         }
         boolean done = false;
         try {
@@ -1384,7 +1459,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 Method getInst = kc.getDeclaredMethod("getKeyboardJni");
                 getInst.setAccessible(true);
                 Object inst = getInst.invoke(null);
-                Object[] a = buildCandidateUpArgs(paint, index, word);
+                Object[] a = buildCandidateUpArgs(code, index, word);
                 m.invoke(inst, a);
                 done = true;
                 if (cfgDebug) {
@@ -1397,10 +1472,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
         if (!done) {
             HeLog.f("ERR", "覆盖键选词未执行 index=" + index);
+            requestOverlayUpdate(list.length);
         }
     }
 
-    private static Object[] buildCandidateUpArgs(Paint paint, int index, String word) {
+    private static Object[] buildCandidateUpArgs(String code, int index, String word) {
         Object[] tpl = candUpTemplate;
         Object[] a;
         if (tpl != null && tpl.length == 12) {
@@ -1418,7 +1494,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         a[2] = index;
         a[3] = word;
         a[4] = "";
-        a[5] = paint.code;
+        a[5] = code;
         a[6] = word;
         a[11] = null;
         return a;
@@ -1597,10 +1673,24 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         Object a0 = param.args.length > 0 ? param.args[0] : null;
                         lastComposing = a0 instanceof CharSequence ? a0.toString() : "";
                         composingAt = System.currentTimeMillis();
+                        if (lastComposing == null || lastComposing.trim().isEmpty()) {
+                            hideOverlay();
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
             });
+            try {
+                Method finish = target.getDeclaredMethod("finishComposingText");
+                finish.setAccessible(true);
+                XposedBridge.hookMethod(finish, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        hideOverlay();
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
             HeLog.f("INIT", "setComposingText Hook 已安装（快照新鲜度）");
         } catch (Throwable t) {
             HeLog.f("ERR", "setComposingText Hook 失败: " + t);
@@ -1653,6 +1743,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             }
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint p = lastPaint;
                 HeLog.f("COMMIT", "原文=[" + beforeText + "] 上屏=[" + args[0]
@@ -2026,6 +2117,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             }
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint _p = lastPaint;
                 HeLog.f("EXECCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
@@ -2135,6 +2227,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格 " + origin + " -> " + first);
 
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint _p = lastPaint;
                 HeLog.f("DOCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
