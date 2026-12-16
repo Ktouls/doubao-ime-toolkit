@@ -711,6 +711,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void onSnapshot(Object[] args) {
         snapshotAt = System.currentTimeMillis();
+        // 新候选快照代表真实状态：解除上一次提交/清空时的抑制，
+        // 否则点过覆盖键选词后剩余编码(分段选词)的首个快照会被 suppressed 吞掉，
+        // 导致剩余候选栏在、2/3 却消失。
+        overlaySuppressed = false;
         barCode = "";
         barWords = null;
         if (args == null || args.length <= ARG_MODE) {
