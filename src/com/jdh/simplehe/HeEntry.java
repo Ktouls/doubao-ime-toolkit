@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.7。
+ * 简单鹤音形挂载 3.8-log。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -83,7 +83,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile boolean cfgMergePrefix = false;
     private static volatile boolean cfgClickFix = true;
     private static volatile boolean cfgSpaceOverride = true;
-    private static volatile boolean cfgDebug = false;
+    private static volatile boolean cfgDebug = true; // 日志版默认开启
     private static volatile int cfgMinExactLen = 1;
     private static volatile int cfgMaxTotal = 24;
     private static volatile long cfgSpaceTtlMs = 1500L;
@@ -230,7 +230,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.7 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -294,7 +294,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         cfgMergePrefix = bool(conf.get("merge_prefix"), cfgMergePrefix);
         cfgClickFix = bool(conf.get("click_fix"), cfgClickFix);
         cfgSpaceOverride = bool(conf.get("space_override"), cfgSpaceOverride);
-        cfgDebug = bool(conf.get("debug"), cfgDebug);
+        cfgDebug = true; // 日志版固定开启，忽略 jdh_config 的 debug=0
         cfgMinExactLen = clampInt(conf.get("min_exact_len"), cfgMinExactLen, 1, 4);
         cfgMaxTotal = clampInt(conf.get("max_total"), cfgMaxTotal, 9, 60);
         cfgSpaceTtlMs = clampLong(conf.get("space_ttl_ms"), cfgSpaceTtlMs, 200, 5000);
@@ -821,6 +821,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
 
         String engineFirst = words[0] != null ? words[0] : "";
+        String engineSnap = joinList(words, 8);
         String[] shown = total == buf.length ? buf : Arrays.copyOf(buf, total);
 
         // 注入格借用哪个候选的 ID/类型：优先"第一个词类型候选"，而不是末位。
@@ -859,6 +860,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
         lastPaint = new Paint(code, shown, own, ownStart, engineFirst);
+        if (cfgDebug) {
+            HeLog.f("SNAP", "编码=" + code + " 精确=" + exact + " 模式=" + lastMode
+                    + " 简单鹤" + own + "格=" + joinList(mine, 8)
+                    + " 豆包" + words.length + "格首=" + engineSnap
+                    + " 合并=" + joinList(shown, 12) + " 种子=格" + seed + " 让位=" + demote);
+        }
 
         if (cfgDebug && exact) {
             if (demote) HeLog.throttled("DEMOTE", "编码=" + code + " 单字[" + mineFirst + "]让位，豆包首选[" + words[0] + "]在前");
@@ -901,6 +908,21 @@ public final class HeEntry implements IXposedHookLoadPackage {
         int[] copy = new int[total];
         if (total > 0) copy[0] = 1;   // 简单鹤置顶首选高亮
         args[ARG_TYPES] = copy;
+    }
+
+    /** 日志用：把候选数组拼成 [a | b | c | …+N]，最多 max 项。 */
+    private static String joinList(String[] arr, int max) {
+        if (arr == null || arr.length == 0) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        int n = Math.min(arr.length, max);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(" | ");
+            String w = arr[i];
+            sb.append(w == null ? "" : w);
+        }
+        if (arr.length > n) sb.append(" | …+").append(arr.length - n);
+        sb.append(']');
+        return sb.toString();
     }
 
     private static boolean containsWord(String[] arr, int count, String target) {
@@ -1095,6 +1117,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         Paint paint = lastPaint;
         if (paint == null || index < 0 || index >= paint.shown.length) {
+            if (cfgDebug) {
+                HeLog.f("CLICKUP", "编码=" + code + " 格" + index + " 无画面或越界"
+                        + " 画面=" + (paint == null ? "无" : paint.code + "/" + paint.shown.length + "格"));
+            }
             return;
         }
 
@@ -1189,7 +1215,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void onCommitText(XC_MethodHook.MethodHookParam param) {
+        private static void onCommitText(XC_MethodHook.MethodHookParam param) {
         Object[] args = param.args;
         if (args == null || args.length < 2) return;
         if (!(args[0] instanceof CharSequence)) return;
@@ -1197,39 +1223,50 @@ public final class HeEntry implements IXposedHookLoadPackage {
         resetPartialSelection();
         long now = System.currentTimeMillis();
         String text = args[0].toString();
-
-        // ① 点击对齐（兜底，不限制必须含汉字，兼容引擎给出纯字母/符号词的场景）
-        String target = clickTarget;
-        if (cfgClickFix && target != null && !target.isEmpty()) {
-            if (now - clickAt > cfgClickTtlMs) {
-                clickTarget = "";
-                clickOrigin = "";
-            } else if (text.equals(target)) {
-                clickTarget = "";
-                clickOrigin = "";
-                return;
-            } else if (text.equals(clickOrigin)) {
-                args[0] = target;
-                clickTarget = "";
-                clickOrigin = "";
-                if (cfgDebug) HeLog.f("CLICKFIX", "上屏 " + text + " -> " + target + "（对齐候选栏显示）");
-                return;
-            } else if (cfgDebug) {
-                HeLog.f("CLICKMISS", "点击后上屏[" + text + "]，与显示[" + target + "]/引擎[" + clickOrigin + "]都不符");
+        final String beforeText = text;
+        final String beforeCode = lastPaint != null ? lastPaint.code : "";
+        try {
+            // ① 点击对齐（兜底，不限制必须含汉字，兼容引擎给出纯字母/符号词的场景）
+            String target = clickTarget;
+            if (cfgClickFix && target != null && !target.isEmpty()) {
+                if (now - clickAt > cfgClickTtlMs) {
+                    clickTarget = "";
+                    clickOrigin = "";
+                } else if (text.equals(target)) {
+                    clickTarget = "";
+                    clickOrigin = "";
+                    return;
+                } else if (text.equals(clickOrigin)) {
+                    args[0] = target;
+                    clickTarget = "";
+                    clickOrigin = "";
+                    if (cfgDebug) HeLog.f("CLICKFIX", "上屏 " + text + " -> " + target + "（对齐候选栏显示）");
+                    return;
+                } else if (cfgDebug) {
+                    HeLog.f("CLICKMISS", "点击后上屏[" + text + "]，与显示[" + target + "]/引擎[" + clickOrigin + "]都不符");
+                }
             }
-        }
 
-        // ② 空格兜底：若豆包对纯字母/符号候选跳过 DoCommit 直接走 commitText
-        if (cfgSpaceOverride && spaceArmed) {
-            spaceArmed = false;
-            if (now - spaceAt > cfgSpaceTtlMs) return;
-            Paint paint = lastPaint;
-            if (paint == null || paint.shown.length == 0) return;
-            String first = paint.first();
-            if (first == null || first.isEmpty() || text.equals(first)) return;
-            if (shouldSpaceReplace(text, paint.engineFirst, paint.code)) {
-                args[0] = first;
-                if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格(commitText) " + text + " -> " + first);
+            // ② 空格兜底：若豆包对纯字母/符号候选跳过 DoCommit 直接走 commitText
+            if (cfgSpaceOverride && spaceArmed) {
+                spaceArmed = false;
+                if (now - spaceAt > cfgSpaceTtlMs) return;
+                Paint paint = lastPaint;
+                if (paint == null || paint.shown.length == 0) return;
+                String first = paint.first();
+                if (first == null || first.isEmpty() || text.equals(first)) return;
+                if (shouldSpaceReplace(text, paint.engineFirst, paint.code)) {
+                    args[0] = first;
+                    if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格(commitText) " + text + " -> " + first);
+                }
+            }
+        } finally {
+            if (cfgDebug) {
+                Paint p = lastPaint;
+                HeLog.f("COMMIT", "原文=[" + beforeText + "] 上屏=[" + args[0]
+                        + "] 画面码=" + beforeCode + " 当前码=" + (p != null ? p.code : "-")
+                        + " 画面=" + (p != null ? joinList(p.shown, 8) : "-")
+                        + " 引擎首=[" + (p != null ? p.engineFirst : "") + "]");
             }
         }
     }
@@ -1506,6 +1543,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         // 与 onCommitText/onDoCommit 一致：任何上屏都要清掉点击挂起的分段判定，
         // 否则 executeCommit 上屏后 pendingPartialClick 残留，下一帧短编码会被
         // 误判成分段选词，导致后续候选注入中断（何方神圣消失、退化成很+uu分段）。
+        final String _logBefore = args[0].toString();
+        final String _logCode = lastPaint != null ? lastPaint.code : "";
+        try {
         resetPartialSelection();
         if (!cfgSpaceOverride || !spaceArmed) return;
         spaceArmed = false;
@@ -1519,6 +1559,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (!shouldSpaceReplace(origin, paint.engineFirst, paint.code)) return;
         args[0] = first;
         if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格(executeCommit) " + origin + " -> " + first);
+
+        } finally {
+            if (cfgDebug) {
+                Paint _p = lastPaint;
+                HeLog.f("EXECCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
+                        + "] 画面码=" + _logCode + " 当前码=" + (_p != null ? _p.code : "-")
+                        + " 画面=" + (_p != null ? joinList(_p.shown, 8) : "-")
+                        + " 引擎首=[" + (_p != null ? _p.engineFirst : "") + "]");
+            }
+        }
     }
 
     private static void onDoCommit(XC_MethodHook.MethodHookParam param) {
@@ -1526,6 +1576,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (args == null || args.length < 5) return;
         if (!(args[0] instanceof CharSequence)) return;
 
+        final String _logBefore = args[0].toString();
+        final String _logCode = lastPaint != null ? lastPaint.code : "";
+        try {
         resetPartialSelection();
         long now = System.currentTimeMillis();
 
@@ -1565,6 +1618,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
             args[3] = first;
         }
         if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格 " + origin + " -> " + first);
+
+        } finally {
+            if (cfgDebug) {
+                Paint _p = lastPaint;
+                HeLog.f("DOCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
+                        + "] 画面码=" + _logCode + " 当前码=" + (_p != null ? _p.code : "-")
+                        + " 画面=" + (_p != null ? joinList(_p.shown, 8) : "-")
+                        + " 引擎首=[" + (_p != null ? _p.engineFirst : "") + "]");
+            }
+        }
     }
 
     /**
