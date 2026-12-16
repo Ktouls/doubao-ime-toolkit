@@ -235,10 +235,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile Method playKeyClickMethod;
     private static volatile Method getCurrentKbdTypeMethod;
     private static volatile Method getKeyboardJniMethod;
+    private static volatile Method hasPreeditMethod;
     /** 覆盖键当前配色（跟豆包 skin 深浅色）。 */
     private static volatile int overlayBgColor = 0xFFFFFFFF;
     private static volatile int overlayPressedColor = 0xFFBDC2C8;
     private static volatile int overlayTextColor = 0xFF000000;
+    private static volatile android.graphics.Typeface overlayTypeface;
 
     /** 分段选词态：点击候选后若未上屏且剩余编码缩短，说明豆包正处于长句/分段选词，后续尾段交还豆包。 */
     private static volatile int lastSnapshotCodeLen;
@@ -1405,6 +1407,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static int desiredOverlayCount() {
         if (overlaySuppressed) return 0;
         if (!isAllowedBoard()) return 0;
+        if (!hasPreeditSafe()) return 0;
         Paint p = lastPaint;
         if (p != null && p.shown != null) return p.shown.length;
         String[] w = barWords;
@@ -1443,6 +1446,24 @@ public final class HeEntry implements IXposedHookLoadPackage {
         return bt <= 0;
     }
 
+    /** 当前是否仍有组合/预编辑状态（KeyboardJni.hasPreedit 静态方法）。拿不到时保守返回 true。 */
+    private static boolean hasPreeditSafe() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return true;
+            Method m = hasPreeditMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("hasPreedit");
+                m.setAccessible(true);
+                hasPreeditMethod = m;
+            }
+            Object r = m.invoke(null);
+            return !(r instanceof Boolean) || (Boolean) r;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     private static void syncOverlayState() {
         requestOverlayUpdate(desiredOverlayCount());
     }
@@ -1467,7 +1488,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
-        if (count >= 2 && !isAllowedBoard()) count = 0;
+        if (count >= 2 && (!isAllowedBoard() || !hasPreeditSafe())) count = 0;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1488,7 +1509,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
             if (kb == null) return;
             if (overlaySuppressed) count = 0;
-            if (count >= 2 && !isAllowedBoard()) count = 0;
+            if (count >= 2 && (!isAllowedBoard() || !hasPreeditSafe())) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
             if (!(vp instanceof android.view.ViewGroup)) return;
@@ -1629,11 +1650,38 @@ public final class HeEntry implements IXposedHookLoadPackage {
         overlayBgColor = dark ? 0xFF737373 : 0xFFFFFFFF;
         overlayPressedColor = dark ? 0xFF4D4D4D : 0xFFBDC2C8;
         overlayTextColor = dark ? 0xFFF8F8F8 : 0xFF000000;
+        // 字体与字母键一致：豆包 skin `key_letter` = qihei、weight 380、size 57；
+        // KeyboardView.getQiheiTypeface() 就是这份 qihi 字体对象（res 字体）。
+        try {
+            if (overlayTypeface == null) {
+                Class<?> kv = Class.forName("com.bytedance.android.input.keyboard.KeyboardView", false,
+                        kb.getClass().getClassLoader());
+                Method m = kv.getDeclaredMethod("getQiheiTypeface");
+                m.setAccessible(true);
+                Object tf = m.invoke(null);
+                if (tf instanceof android.graphics.Typeface) {
+                    android.graphics.Typeface base = (android.graphics.Typeface) tf;
+                    try {
+                        overlayTypeface = android.graphics.Typeface.create(base, 380, false);
+                    } catch (Throwable t2) {
+                        overlayTypeface = base;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 字号按键盘高缩放（skin size 57，实测 h=858→约114px、h=1313→约174px）
+        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.1329f : 0f;
         for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
             if (v == null) continue;
             try {
                 if (v instanceof android.widget.TextView) {
-                    ((android.widget.TextView) v).setTextColor(overlayTextColor);
+                    android.widget.TextView tv = (android.widget.TextView) v;
+                    tv.setTextColor(overlayTextColor);
+                    if (overlayTypeface != null) tv.setTypeface(overlayTypeface);
+                    if (textPx > 0f) {
+                        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textPx);
+                    }
                 }
                 android.graphics.drawable.Drawable bg = v.getBackground();
                 if (bg instanceof android.graphics.drawable.GradientDrawable) {
