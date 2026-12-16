@@ -1,5 +1,26 @@
 # 简单鹤音形挂载 · 简码保留版（豆包输入法 · LSPosed 模块）
 
+## 最新版：`feat/comma2-cn3`（与远程现有版本的区别）
+
+> 本分支为**独立试验分支，不合并**进 `main` / `single-only` / `xhyx`；现有版本保持原样。
+> 以下只列最终差异（不含中间迭代过程）。
+
+### 新功能：输入态「逗号键选第 2 / 中英键选第 3」
+
+- 当处于**中文 26 键板**（双拼）且仍有预编辑/候选时，在**逗号键**位置覆盖一个「2」按钮、**中英切换键**位置覆盖一个「3」按钮；点击分别上屏当前候选栏第 2 / 第 3 个候选，随即隐藏。
+- 按钮**直接盖在原生键上**（不依赖原生按键事件，也不改原生逗号/中英键本身）：位置、大小按底排键实测矩形计算，并随「键盘高度调节」自动缩放（顶 = 0.745×h + 56、底 = h − 20，四周多盖 3px）。
+- **外观与字母键一致**：
+  - 底色 / 按下色 / 文字色跟豆包 skin 深浅色：
+    - 浅色：`#FFFFFFFF` / `#FFBDC2C8` / `#FF000000`
+    - 深色：`#FF737373` / `#FF4D4D4D` / `#FFF8F8F8`（由 skin 的半透明白叠 `#3D3D3D` 合成的不透明实色）
+  - 字体：`KeyboardView.getQiheiTypeface()`（qihei），字重 380；字号 `0.076956 × 键盘高`（随键盘高度缩放）。
+  - 圆角：`0.112 × 按钮高`；无阴影。
+  - 按压反馈：复用豆包 `KeyboardJni.PlayKeyClick(KeySound.KEYBOARD, KeyVibrate.STANDARD)`，跟随键盘声音/震动设置。
+- **仅在中文 26 板显示**：用 `KeyboardJni.getCurrentKbdType()` 判断（`kPinyin26 = 0`）；切数字 / 符号 / 英文等板式一律隐藏（即使候选栏/组合态还在）。
+- **隐藏时机**：提交上屏（`executeCommit` / `DoCommit` / `commitText`）、输入框切换（`ImeService` 的 `onStartInput` / `onFinishInput` / `onStartInputView` / `onFinishInputView`）、展开更多候选栏（`notifyMoreCandidateSnapshot`）、键盘可见性变化/重建、删除键上滑清空（`hasPreedit()` 为 false 兜底）、键盘收起；另有 300ms 看门狗按状态重贴或隐藏，深浅色切换/键盘重建后自动改挂到当前 `KeyboardView` 的 parent。
+- **长编码也有效**：编码超过 4 码（模块不再注入、交给豆包原生候选）时，仍用候选栏原始快照 `barCode / barWords` 提供第 2 / 第 3 候选。
+- **日志默认开启**：`cfgDebug = true`（忽略 `jdh_config` 的 `debug=0`），继续双目录写 `Download/jdh_he_日期.log` 与豆包 `files/jdh_he_日期.log`，每日清理。
+
 ## v3.8 更新（豆包 1.5.8 适配 + 功能键显示修复）
 
 - 适配豆包输入法 **1.5.8**（versionCode 100508018）：空格上屏改走 `KeyboardJni.executeCommit`，新增 `commitForSpace` 布防。
