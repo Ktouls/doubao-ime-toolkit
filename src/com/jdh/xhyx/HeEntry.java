@@ -316,6 +316,76 @@ public final class HeEntry implements IXposedHookLoadPackage {
         hookKeyboardTouch(lp.classLoader);
         hookImeLifecycle(lp.classLoader);
         installTypefaceCache(lp.classLoader);
+        hookLoginForceSms(lp.classLoader);
+    }
+
+    /**
+     * 登录兜底：让豆包输入法检测不到手机里装了豆包 App → 不提示「豆包账号一键登录」，
+     * 只走手机号验证码登录（H5 flow-account）。仅作用于豆包输入法进程。
+     */
+    private static void hookLoginForceSms(ClassLoader loader) {
+        // ① 包管理器检测：DefaultAccountLoginEntryUiService 用
+        //    getActivityInfo(ComponentName("com.larus.nova","com.larus.nova.auth.AccountGroupAuthActivity"))
+        //    判断豆包 App 是否可一键登录；这里对该组件抛 NameNotFoundException（=没装）。
+        try {
+            Class<?> apm = Class.forName("android.app.ApplicationPackageManager", false, loader);
+            final java.util.List<Method> ms = new java.util.ArrayList<>();
+            for (Method mm : apm.getDeclaredMethods()) {
+                if ("getActivityInfo".equals(mm.getName())
+                        && mm.getParameterTypes().length >= 1
+                        && mm.getParameterTypes()[0] == android.content.ComponentName.class) {
+                    ms.add(mm);
+                }
+            }
+            if (!ms.isEmpty()) {
+                XC_MethodHook h = new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object a0 = param.args.length > 0 ? param.args[0] : null;
+                            if (a0 instanceof android.content.ComponentName) {
+                                String cls = ((android.content.ComponentName) a0).getClassName();
+                                if (cls != null && cls.endsWith(".auth.AccountGroupAuthActivity")) {
+                                    param.setThrowable(new android.content.pm.PackageManager.NameNotFoundException(cls));
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                };
+                for (Method mm : ms) {
+                    try { mm.setAccessible(true); XposedBridge.hookMethod(mm, h); } catch (Throwable ignored) {}
+                }
+                HeLog.f("INIT", "登录钩子: 隐藏豆包账号一键登录组件(" + ms.size() + " 个 getActivityInfo 重载)");
+            } else {
+                HeLog.f("ERR", "登录钩子: 未找到 ApplicationPackageManager.getActivityInfo");
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "登录钩子(PM)失败: " + t);
+        }
+        // ② 兜底：强制 xi0.f 的 isGroupAuthAvailable=false（登录入口 UI 的另外几条分支）。
+        try {
+            Class<?> fcls = Class.forName("xi0.f", false, loader);
+            int n = 0;
+            for (Method mm : fcls.getDeclaredMethods()) {
+                if ("a".equals(mm.getName()) && mm.getParameterTypes().length == 5) {
+                    XposedBridge.hookMethod(mm, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object[] a = param.args;
+                                if (a != null && a.length > 2 && a[2] instanceof Boolean) a[2] = Boolean.FALSE;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    n++;
+                }
+            }
+            if (n > 0) HeLog.f("INIT", "登录钩子: 已强制 isGroupAuthAvailable=false");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "登录钩子(f)失败: " + t);
+        }
     }
 
     // =====================================================================
@@ -1313,6 +1383,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // =====================================================================
 
     private static volatile boolean overlaySuppressed;
+    private static volatile String overlayLastState = "";
+
+    private static void logOverlayState(String st) {
+        if (!cfgDebug) return;
+        if (st.equals(overlayLastState)) return;
+        overlayLastState = st;
+        HeLog.f("OVL", st);
+    }
 
     /** 提交/结束/键盘隐藏时调用：强制隐藏，直到下一次真正的候选快照再把覆盖键显示出来。 */
     private static void hideOverlay() {
@@ -1334,7 +1412,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static int desiredOverlayCount() {
         if (overlaySuppressed) return 0;
         if (!isAllowedBoard()) return 0;
-        if (!hasPreeditSafe()) return 0;
+        // 注意：不要用 KeyboardJni.hasPreedit()（= SelectionTracker.composingLength>0）做闸门。
+        // 有的宿主（如小米笔记的多行编辑框）不上报 composing 区间，hasPreedit() 恒为 false，
+        // 导致明明有候选却不显示覆盖键。是否有候选以 snapshot 维护的 lastPaint/barWords 为准。
         Paint p = lastPaint;
         if (p != null && p.shown != null) return p.shown.length;
         String[] w = barWords;
@@ -1415,7 +1495,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
-        if (count >= 2 && (!isAllowedBoard() || !hasPreeditSafe())) count = 0;
+        if (count >= 2 && !isAllowedBoard()) count = 0;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1434,17 +1514,23 @@ public final class HeEntry implements IXposedHookLoadPackage {
         try {
             int count = overlayShownCount;
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
-            if (kb == null) return;
+            if (kb == null) { logOverlayState("kb=null count=" + count); return; }
             if (overlaySuppressed) count = 0;
-            if (count >= 2 && (!isAllowedBoard() || !hasPreeditSafe())) count = 0;
+            if (count >= 2 && !isAllowedBoard()) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
-            if (!(vp instanceof android.view.ViewGroup)) return;
+            if (!(vp instanceof android.view.ViewGroup)) {
+                logOverlayState("parent不是ViewGroup count=" + count + " vp=" + vp);
+                return;
+            }
             android.view.ViewGroup parent = (android.view.ViewGroup) vp;
             if (count < 2) {
                 if (overlayBtn2 != null) overlayBtn2.setVisibility(android.view.View.GONE);
                 if (overlayBtn3 != null) overlayBtn3.setVisibility(android.view.View.GONE);
                 if (uiHandler != null) uiHandler.removeCallbacks(overlayWatchdog);
+                logOverlayState("hide count=" + count + " sup=" + overlaySuppressed
+                        + " board=" + currentBoardType() + " preedit=" + hasPreeditSafe()
+                        + " shown=" + kb.isShown() + " winVis=" + kb.getWindowVisibility());
                 return;
             }
             if (overlayBtn2 == null) {
@@ -1455,8 +1541,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 旧 parent 还引用着覆盖键（getParent 非空）→ 必须显式改挂到当前 parent。
             ensureOverlayAttached(parent, overlayBtn2);
             ensureOverlayAttached(parent, overlayBtn3);
+            try {
+                overlayBtn2.bringToFront();
+                overlayBtn3.bringToFront();
+            } catch (Throwable ignored) {
+            }
             int kw = kb.getWidth(), kh = kb.getHeight();
-            if (kw <= 0 || kh <= 0) return;
+            if (kw <= 0 || kh <= 0) {
+                logOverlayState("等布局 kw=" + kw + " kh=" + kh + " count=" + count);
+                if (uiHandler != null) {
+                    uiHandler.removeCallbacks(overlayWatchdog);
+                    uiHandler.postDelayed(overlayWatchdog, 200);
+                }
+                return;
+            }
             // 底排键位置随「键盘高度」设置线性变化（实测 KeyboardView 高度 h=858 与 h=1313）：
             //   底排顶 = 0.745*h + 56，底 = h - 20（KeyboardView 内坐标）。
             // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
@@ -1470,6 +1568,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
+            logOverlayState("show count=" + count + " attached2=" + (overlayBtn2.getParent() == parent)
+                    + " attached3=" + (overlayBtn3.getParent() == parent)
+                    + " vis2=" + overlayBtn2.getVisibility() + " vis3=" + overlayBtn3.getVisibility()
+                    + " kw=" + kw + " kh=" + kh + " board=" + currentBoardType());
             if (uiHandler != null) {
                 uiHandler.removeCallbacks(overlayWatchdog);
                 uiHandler.postDelayed(overlayWatchdog, 300);
