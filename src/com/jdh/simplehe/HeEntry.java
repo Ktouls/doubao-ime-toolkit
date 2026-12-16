@@ -1484,6 +1484,17 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     requestOverlayUpdate(expect);
                     return;
                 }
+                if (overlayShownCount >= 2) {
+                    // 删完最后一个字时豆包不再发候选快照（lastPaint 残留 → 覆盖键留在空输入框上）。
+                    // 这里拿 InputConnection 光标前文本核对一下：已经不以当前编码结尾就收起。
+                    int chk = inputCodeStillThere();
+                    if (chk == 0) {
+                        logOverlayState("hide 输入框已无编码 lastPaint="
+                                + (lastPaint != null ? lastPaint.code : "-"));
+                        requestOverlayUpdate(0);
+                        return;
+                    }
+                }
                 if (overlayShownCount >= 2 && uiHandler != null) {
                     // 顺便每 300ms 重新贴一次（键盘高度/大小调节后自动跟上）
                     applyOverlayNow();
@@ -1492,6 +1503,31 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         }
     };
+
+    /** 光标前文本是否仍包含当前编码：1=是/拿不到(不拦)，0=不是，-1=跳过。 */
+    private static int inputCodeStillThere() {
+        try {
+            Paint p = lastPaint;
+            if (p == null || p.code == null) return -1;
+            String want = normalizeCode(p.code);
+            if (want.isEmpty()) return -1;
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return -1;
+            Method gs = kc.getDeclaredMethod("getService");
+            gs.setAccessible(true);
+            Object svc = gs.invoke(null);
+            if (!(svc instanceof android.inputmethodservice.InputMethodService)) return -1;
+            android.view.inputmethod.InputConnection ic =
+                    ((android.inputmethodservice.InputMethodService) svc).getCurrentInputConnection();
+            if (ic == null) return -1;
+            CharSequence before = ic.getTextBeforeCursor(want.length() + 2, 0);
+            if (before == null) return -1;
+            String norm = normalizeCode(before.toString());
+            return norm.endsWith(want) ? 1 : 0;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
@@ -1560,11 +1596,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
             int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
             int rowBottom = kh - 20 + 3;
-            int bh = Math.max(48, rowBottom - rowTop);
-            int cy = rowTop + bh / 2;
-            int bw = Math.max(48, (int) (kw * 0.0967));
-            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546), cy, bw, bh);
-            layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw, bh);
+            int fullH = Math.max(48, rowBottom - rowTop);
+            int cy = rowTop + fullH / 2;
+            // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
+            // 逗号键宽 110（1200 宽时 0.0917），双英键宽 113（0.0942），圆角半径≈18（0.123×bh）。
+            // 覆盖键直接取原键大小，做到完全覆盖、圆角一致。
+            int bh = Math.max(44, fullH - 9);
+            int bw2 = Math.max(44, Math.round(kw * 0.0917f));
+            int bw3 = Math.max(44, Math.round(kw * 0.0942f));
+            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546), cy, bw2, bh);
+            layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw3, bh);
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
@@ -1612,8 +1653,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
         try {
             android.graphics.drawable.Drawable bg = btn.getBackground();
             if (bg instanceof android.graphics.drawable.GradientDrawable) {
-                // 原键圆角约 16px（键高 143px）→ 按高度比例跟随缩放
-                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(bh * 0.112f);
+                // 原键圆角半径实测≈18px（键高146）→ 按高度比例跟随
+                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(bh * 0.1233f);
             }
         } catch (Throwable ignored) {
         }
@@ -1700,7 +1741,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         // 字号按键盘高缩放（0.06996*h 再调大 10% → 0.076956*h）
-        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.076956f : 0f;
+        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.070f : 0f;
         for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
             if (v == null) continue;
             try {
