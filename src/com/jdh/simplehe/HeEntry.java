@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log10。
+ * 简单鹤音形挂载 3.8-log11。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -233,7 +233,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log10 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log11 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -257,6 +257,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         try {
             Class<?> keyboard = Class.forName(KEYBOARD_JNI, false, lp.classLoader);
             hookCandidateBar(keyboard);
+            hookKeyEvents(keyboard);
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
             hookCandidateTouch(keyboard);
@@ -1003,6 +1004,40 @@ public final class HeEntry implements IXposedHookLoadPackage {
             HeLog.f("INIT", "showEmojiView Hook 已安装");
         } catch (Throwable t) {
             HeLog.f("ERR", "showEmojiView hook 失败: " + t);
+        }
+    }
+
+    /** 探测用：给 switchKeyboard / setChineseBoard / commitSymbol 等打点，确认逗号、中英键走了哪个调用。 */
+    private static void hookKeyEvents(final Class<?> keyboard) {
+        try {
+            int hooked = 0;
+            for (final java.lang.reflect.Method m : keyboard.getDeclaredMethods()) {
+                String n = m.getName();
+                if (!(n.equals("switchKeyboard") || n.equals("setChineseBoard")
+                        || n.equals("setChineseBoardWithCompletion") || n.equals("switchToMainKeyboard")
+                        || n.equals("IsEnglishKeyboard") || n.equals("commitSymbol")
+                        || n.equals("setKeyboardSwitchEntrySource") || n.equals("onFunctionKey"))) continue;
+                try {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!cfgDebug) return;
+                            StringBuilder sb = new StringBuilder();
+                            if (param.args != null) {
+                                for (Object a : param.args) sb.append('[').append(a).append(']');
+                            }
+                            Paint p = lastPaint;
+                            HeLog.f("KEYHOOK", m.getName() + " args=" + sb
+                                    + " 画面码=" + (p != null ? p.code : "-")
+                                    + " 画面=" + (p != null ? joinList(p.shown, 8) : "-"));
+                        }
+                    });
+                    hooked++;
+                } catch (Throwable ignored) {}
+            }
+            HeLog.f("INIT", "按键探测 Hook 已安装 数量=" + hooked);
+        } catch (Throwable t) {
+            HeLog.f("ERR", "按键探测 Hook 失败: " + t);
         }
     }
 
