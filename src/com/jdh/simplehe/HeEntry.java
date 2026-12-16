@@ -233,6 +233,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile String barCode = "";
     private static volatile String[] barWords;
     private static volatile Method playKeyClickMethod;
+    private static volatile Method getCurrentKbdTypeMethod;
+    private static volatile Method getKeyboardJniMethod;
     /** 覆盖键当前配色（跟豆包 skin 深浅色）。 */
     private static volatile int overlayBgColor = 0xFFFFFFFF;
     private static volatile int overlayPressedColor = 0xFFBDC2C8;
@@ -1219,6 +1221,37 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     }
                 });
             }
+            // 实际切数字/符号/英文板走 native 的板式变更，会回调这个静态方法
+            XposedBridge.hookAllMethods(keyboard, "onKeyboardBoardTypeChanged", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        hideOverlay();
+                        if (cfgDebug) {
+                            HeLog.f("KBDTYPE", "onKeyboardBoardTypeChanged 当前板式=" + currentBoardType());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            // 删除键上滑清空（清掉输入内容/候选）
+            for (final String name : new String[]{"doUpClearAction", "clearSwipeText"}) {
+                try {
+                    XposedBridge.hookAllMethods(keyboard, name, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                hideOverlay();
+                                if (cfgDebug) {
+                                    HeLog.f("OVERLAY", name + " -> 隐藏覆盖键");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
             HeLog.f("INIT", "键盘切换 Hook 已安装");
         } catch (Throwable t) {
             HeLog.f("ERR", "键盘切换 Hook 失败: " + t);
@@ -1371,10 +1404,43 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static int desiredOverlayCount() {
         if (overlaySuppressed) return 0;
+        if (!isAllowedBoard()) return 0;
         Paint p = lastPaint;
         if (p != null && p.shown != null) return p.shown.length;
         String[] w = barWords;
         return w != null ? w.length : 0;
+    }
+
+    /** 当前键盘板式（KeyboardJni.getCurrentKbdType 返回 InputBoardType.ordinal）。 */
+    private static int currentBoardType() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return -1;
+            Method gi = getKeyboardJniMethod;
+            if (gi == null) {
+                gi = kc.getDeclaredMethod("getKeyboardJni");
+                gi.setAccessible(true);
+                getKeyboardJniMethod = gi;
+            }
+            Object inst = gi.invoke(null);
+            Method m = getCurrentKbdTypeMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("getCurrentKbdType");
+                m.setAccessible(true);
+                getCurrentKbdTypeMethod = m;
+            }
+            Object r = m.invoke(inst);
+            return r instanceof Integer ? (Integer) r : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** 只允许在中文 26 键板（kPinyin26=0，双拼用的就是这块）显示覆盖键；数字/符号/英文等一律不显示。
+     *  -1 表示拿不到板式，保守放行（退回旧逻辑）。 */
+    private static boolean isAllowedBoard() {
+        int bt = currentBoardType();
+        return bt <= 0;
     }
 
     private static void syncOverlayState() {
@@ -1401,6 +1467,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
+        if (count >= 2 && !isAllowedBoard()) count = 0;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1421,6 +1488,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
             if (kb == null) return;
             if (overlaySuppressed) count = 0;
+            if (count >= 2 && !isAllowedBoard()) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
             if (!(vp instanceof android.view.ViewGroup)) return;
@@ -1827,6 +1895,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             });
             HeLog.f("INIT", "commitText Hook 已安装（上屏最后一道闸）");
+            // 删除键清空等会走 deleteSurroundingText，顺手隐藏覆盖键
+            try {
+                Method del = wrapper.getDeclaredMethod("deleteSurroundingText", int.class, int.class);
+                XposedBridge.hookMethod(del, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            hideOverlay();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable t) {
             HeLog.f("ERR", "commitText Hook 失败: " + t);
         }
