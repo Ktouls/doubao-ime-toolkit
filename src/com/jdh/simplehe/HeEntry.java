@@ -232,6 +232,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
     /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
     private static volatile String barCode = "";
     private static volatile String[] barWords;
+    /** 最近一次快照的豆包原生候选词（merge 前的 args[2]），用于判断某格是否被模块改写过。 */
+    private static volatile String[] origWords;
+    /** 覆盖键/劫持点击自己调用 onCandidateBarItemButtonUp 时置位，避免 onCandidateUp 递归劫持。 */
+    private static volatile boolean selfInvokingCandidate;
+    /** 劫持点击时让回灌的 args[1]/args[2] 用 id=0（普通词候选分支），避开某些 id 被 native 当特殊候选不直接上屏。 */
+    private static volatile boolean hijackUseZeroId;
+    /** 最近一次真实 executeCommit 的参数模板（含 schema 等对象），用于劫持点击直接提交。 */
+    private static volatile Object[] execCommitTemplate;
     private static volatile Method playKeyClickMethod;
     private static volatile Method getCurrentKbdTypeMethod;
     private static volatile Method getKeyboardJniMethod;
@@ -717,6 +725,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         overlaySuppressed = false;
         barCode = "";
         barWords = null;
+        origWords = null;
         if (args == null || args.length <= ARG_MODE) {
             resetPartialSelection();
             clearExact();
@@ -753,6 +762,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         // 供覆盖键「2/3」在纯豆包候选状态下也能选第 2/第 3 个。
         barCode = code;
         barWords = words.clone();
+        origWords = words.clone();
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
@@ -901,6 +911,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
             for (int i = 0; i < words.length; i++) {
                 words[i] = i < shown.length ? shown[i] : "";
             }
+        }
+        // 【实验】把简单鹤自己注入的前 own 格统一标成 type=1（和原生候选0同型），
+        // 避免某些 id（如 ofyu 第10格）被 native 当特殊候选不直接上屏。
+        try {
+            if (cfgMergeAll && (shown.length != words.length) && args[ARG_TYPES] instanceof int[]) {
+                int[] tt = (int[]) args[ARG_TYPES];
+                for (int ii = 0; ii < own && ii < tt.length; ii++) tt[ii] = 1;
+            }
+        } catch (Throwable ignored) {
         }
         syncAuxArray(args, ARG_AUX_1, origIdx, shown.length);
         syncAuxArray(args, ARG_AUX_2, origIdx, shown.length);
@@ -1116,6 +1135,18 @@ public final class HeEntry implements IXposedHookLoadPackage {
      * 彻底放手：清空当前编码状态 <b>以及画面快照</b>。
      */
     private static void clearExact() {
+        if (cfgDebug) {
+            try {
+                StackTraceElement[] st = new Throwable().getStackTrace();
+                String who = st.length > 1 ? st[1].getClassName() + "#" + st[1].getMethodName()
+                        + ":" + st[1].getLineNumber() : "?";
+                String who2 = st.length > 2 ? st[2].getClassName() + "#" + st[2].getMethodName()
+                        + ":" + st[2].getLineNumber() : "?";
+                HeLog.f("CLEAR", "清 lastPaint code=" + (lastPaint != null ? lastPaint.code : "-")
+                        + " by " + who + " <- " + who2);
+            } catch (Throwable ignored) {
+            }
+        }
         lastPaint = null;
         syncOverlayState();
         clickOrigin = "";
@@ -1727,6 +1758,64 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    private static void invokeNativeClick(int index, String code, String word) {
+        // native onCandidateBarItemButtonUp 对第 9/10 个槽(id 8/9)会走特殊候选分支不提交，
+        // 这两格改为直接调 doCommitWithTextResult（内部就是 executeCommit）上屏显示词。
+        if (index == 8 || index == 9) {
+            try {
+                Class<?> kc = keyboardClassRef;
+                Object[] tpl = execCommitTemplate;
+                if (kc != null && tpl != null && tpl.length >= 9) {
+                    Object[] a = tpl.clone();
+                    a[0] = word;
+                    if (a[3] instanceof CharSequence) a[3] = "";
+                    if (a[4] instanceof CharSequence) a[4] = word;
+                    Method em = null;
+                    for (Method mm : kc.getDeclaredMethods()) {
+                        if ("executeCommit".equals(mm.getName()) && mm.getParameterTypes().length == 9) {
+                            em = mm;
+                            break;
+                        }
+                    }
+                    if (em != null) {
+                        em.setAccessible(true);
+                        selfInvokingCandidate = true;
+                        try {
+                            em.invoke(null, a);
+                        } finally {
+                            selfInvokingCandidate = false;
+                        }
+                        if (cfgDebug) HeLog.f("OVERLAY", "直接提交 index=" + index + " 词=[" + word + "] via template executeCommit");
+                        return;
+                    }
+                }
+            } catch (Throwable t) {
+                HeLog.f("ERR", "直接提交失败 index=" + index + " : " + t);
+            }
+        }
+        try {
+            Method m = candUpMethodRef;
+            Class<?> kc = keyboardClassRef;
+            if (m == null || kc == null) return;
+            Method getInst = kc.getDeclaredMethod("getKeyboardJni");
+            getInst.setAccessible(true);
+            Object inst = getInst.invoke(null);
+            Object[] a = buildCandidateUpArgs(code, index, word);
+            selfInvokingCandidate = true;
+            try {
+                m.invoke(inst, a);
+            } finally {
+                selfInvokingCandidate = false;
+            }
+            if (cfgDebug) {
+                HeLog.f("OVERLAY", "重放候选点击 index=" + index + " 码=" + code + " 词=[" + word + "] 成功 args="
+                        + java.util.Arrays.toString(a));
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "重放候选点击失败 index=" + index + " 词=" + word + " : " + t);
+        }
+    }
+
     private static void chooseCandidateFromOverlay(int index) {
         String[] list = null;
         String code = null;
@@ -1762,7 +1851,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 getInst.setAccessible(true);
                 Object inst = getInst.invoke(null);
                 Object[] a = buildCandidateUpArgs(code, index, word);
-                m.invoke(inst, a);
+                selfInvokingCandidate = true;
+                try {
+                    m.invoke(inst, a);
+                } finally {
+                    selfInvokingCandidate = false;
+                }
                 done = true;
                 if (cfgDebug) {
                     HeLog.f("OVERLAY", "注入 onCandidateBarItemButtonUp 成功 args="
@@ -1798,6 +1892,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
         a[4] = "";
         a[5] = code;
         a[6] = word;
+        // 关键：模板来自真实点击时 a7/a8 可能带“第二页/偏移”信息（如 1,2），
+        // 原样回灌 native 会走翻页路径不直接上屏（只把错词塞进预编辑）。
+        // 覆盖键/劫持点击统一清零，按“第一页普通候选点击”处理。
+        if (a.length > 7) a[7] = 0;
+        if (a.length > 8) a[8] = 0;
+        if (a.length > 9) a[9] = Boolean.FALSE;
+        if (a.length > 10) a[10] = Boolean.FALSE;
         a[11] = null;
         return a;
     }
@@ -1879,6 +1980,47 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + (overThreshold ? " ← 已超阈值，豆包会当长按处理" : ""));
         }
 
+        // 所有普通候选点击（kind=0）统一由模块按“显示词”重放 onCandidateBarItemButtonUp：
+        // 1.5.10 原生点击对某些 id / 分页格会走特殊分支，只把词塞进预编辑而不提交
+        // （如 ofyu 的 ⑥⑧⑨⑩ → 欧服鱼/欧非鱼），或点了没反应。
+        if (!selfInvokingCandidate && kindOf(args) == 0 && index >= 0) {
+            String[] hl = null;
+            String hc = null;
+            Paint hp = lastPaint;
+            if (hp != null && hp.shown != null) {
+                hl = hp.shown;
+                hc = hp.code;
+            } else if (barWords != null) {
+                hl = barWords;
+                hc = barCode;
+            }
+            String w = (hl != null && index < hl.length) ? hl[index] : engineWord;
+            String c2 = (hc != null && !hc.isEmpty()) ? hc : code;
+            if (w != null && !w.isEmpty()) {
+                if (cfgDebug) {
+                    String rawW = (origWords != null && index < origWords.length) ? origWords[index] : "<无原生格>";
+                    HeLog.f("HIJACK", "改由模块按显示词提交 编码=" + c2 + " 格" + index
+                            + " 显示=[" + w + "] 原生词=[" + rawW + "] 画面码=" + hc);
+                }
+                param.setResult(null);
+                final int hi = index;
+                final String fw = w;
+                final String fc = c2;
+                try {
+                    if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            hideOverlay();
+                            invokeNativeClick(hi, fc, fw);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+        }
+
         int baseLen = !code.isEmpty() ? code.length() : lastSnapshotCodeLen;
         if (baseLen > 0) {
             clickedCodeLen = baseLen;
@@ -1886,35 +2028,51 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
 
         Paint paint = lastPaint;
-        if (paint == null || index < 0 || index >= paint.shown.length) {
+        String[] clickWords = null;
+        String clickCode = null;
+        if (paint != null && paint.shown != null) {
+            clickWords = paint.shown;
+            clickCode = paint.code;
+        } else if (barWords != null && barCode != null && !barCode.isEmpty()) {
+            // 快照可能刚被清理掉(lastPaint==null)，但候选栏显示的仍是 barCode/barWords 那批；
+            // 用它们也能还原用户点的是第几格显示词。
+            clickWords = barWords;
+            clickCode = barCode;
+        }
+        if (clickWords == null || index < 0 || index >= clickWords.length) {
             if (cfgDebug) {
                 HeLog.f("CLICKUP", "编码=" + code + " 格" + index + " 无画面或越界"
-                        + " 画面=" + (paint == null ? "无" : paint.code + "/" + paint.shown.length + "格"));
+                        + " 画面=" + (clickWords == null ? "无" : clickCode + "/" + clickWords.length + "格"));
             }
             return;
         }
 
-        if (code.isEmpty() || !code.equals(paint.code)) {
+        if (code.isEmpty() || (clickCode != null && !clickCode.isEmpty() && !code.equals(clickCode))) {
             if (cfgDebug) {
-                HeLog.throttled("CLICKUP", "编码=" + code + " 与画面[" + paint.code + "]不符，不干预");
+                HeLog.throttled("CLICKUP", "编码=" + code + " 与画面[" + clickCode + "]不符，不干预");
             }
             return;
         }
 
-        String shownWord = paint.shown[index];
-        if (shownWord == null || shownWord.isEmpty() || shownWord.equals(engineWord)) {
-            if (cfgDebug) {
-                HeLog.throttled("CLICKUP", "编码=" + code + " 格" + index + " 显示与引擎一致[" + shownWord + "]，不干预");
-            }
-            return;
-        }
-
+        String shownWord = clickWords[index];
+        if (shownWord == null || shownWord.isEmpty()) return;
+        // 即使与引擎词相同也记录：1.5.10 候选点击按 id 取引擎词，
+        // 注入格可能出现 args[3] 是显示文字、native 实际提交同 id 豆包原词（如 ⑩ → 欧飞）；
+        // 由 executeCommit 等上屏出口统一对齐成显示词。
         clickOrigin = engineWord;
         clickTarget = shownWord;
         clickAt = System.currentTimeMillis();
         if (cfgDebug) {
             HeLog.f("CLICK", "编码=" + code + " 格" + index + " 显示[" + shownWord
-                    + "] 引擎[" + engineWord + "]");
+                    + "] 引擎[" + engineWord + "]" + (shownWord.equals(engineWord) ? " (同文也记录)" : ""));
+        }
+    }
+
+    private static int kindOf(Object[] args) {
+        try {
+            return (args != null && args.length > 0 && args[0] instanceof Integer) ? (Integer) args[0] : -1;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
@@ -2034,7 +2192,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     clickTarget = "";
                     clickOrigin = "";
                     return;
-                } else if (text.equals(clickOrigin)) {
+                } else if (!text.equals(target) && !text.endsWith(target) && text.length() <= 6) {
                     args[0] = target;
                     clickTarget = "";
                     clickOrigin = "";
@@ -2389,6 +2547,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static void onExecuteCommit(XC_MethodHook.MethodHookParam param) {
         Object[] args = param.args;
         if (args == null || args.length < 1 || !(args[0] instanceof CharSequence)) return;
+        execCommitTemplate = args.clone();
         String origin = args[0].toString();
         // 与 onCommitText/onDoCommit 一致：任何上屏都要清掉点击挂起的分段判定，
         // 否则 executeCommit 上屏后 pendingPartialClick 残留，下一帧短编码会被
@@ -2397,8 +2556,33 @@ public final class HeEntry implements IXposedHookLoadPackage {
         final String _logCode = lastPaint != null ? lastPaint.code : "";
         try {
             resetPartialSelection();
-            if (!cfgSpaceOverride) return;
             long now = System.currentTimeMillis();
+            // ① 点击对齐：1.5.10 的候选点击上屏走 executeCommit（此前只在 commitText/DoCommit 有对齐）。
+            // 点到的显示词若与 native 实际提交词不同（注入格 id 重排后很常见，如 ⑩ vs 欧飞），
+            // 在这里按显示词替换。
+            String target = clickTarget;
+            if (cfgClickFix && target != null && !target.isEmpty() && clickAt > 0) {
+                if (now - clickAt > cfgClickTtlMs) {
+                    clickTarget = "";
+                    clickOrigin = "";
+                } else {
+                    String cur = args[0].toString();
+                    // 长句分段选词最后一次提交时，origin 是整句累积文本（如 13 字），
+                    // 不能把它换成最后点的那个候选；只有短词（正常单词/符号）才对齐。
+                    if (!cur.equals(target) && !cur.endsWith(target) && cur.length() <= 6) {
+                        args[0] = target;
+                        try {
+                            if (args.length > 3 && args[3] instanceof CharSequence) args[3] = target;
+                        } catch (Throwable ignored) {
+                        }
+                        if (cfgDebug) HeLog.f("CLICKFIX", "executeCommit 点击对齐 " + cur + " -> " + target);
+                    }
+                    clickTarget = "";
+                    clickOrigin = "";
+                }
+            }
+            origin = args[0].toString();
+            if (!cfgSpaceOverride) return;
             Paint paint = lastPaint;
             if (paint == null || paint.shown.length == 0) return;
             boolean armed = spaceArmed;
@@ -2510,7 +2694,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (cfgClickFix && target != null && !target.isEmpty()
                 && now - clickAt <= cfgClickTtlMs) {
             String origin = args[0].toString();
-            if (!origin.equals(target) && origin.equals(clickOrigin)) {
+            if (!origin.equals(target) && !origin.endsWith(target) && origin.length() <= 6) {
                 args[0] = target;
                 if (args[3] instanceof CharSequence) args[3] = target;
                 if (cfgDebug) HeLog.f("COMMITFIX", "记账 " + origin + " -> " + target);
