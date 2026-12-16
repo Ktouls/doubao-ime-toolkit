@@ -232,6 +232,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
     private static volatile String barCode = "";
     private static volatile String[] barWords;
+    private static volatile Method playKeyClickMethod;
 
     /** 分段选词态：点击候选后若未上屏且剩余编码缩短，说明豆包正处于长句/分段选词，后续尾段交还豆包。 */
     private static volatile int lastSnapshotCodeLen;
@@ -1476,7 +1477,37 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 chooseCandidateFromOverlay(candIndex);
             }
         });
+        tv.setOnTouchListener(new android.view.View.OnTouchListener() {
+            @Override
+            public boolean onTouch(android.view.View v, android.view.MotionEvent ev) {
+                try {
+                    if (ev != null && ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                        playKeyFeedback();
+                    }
+                } catch (Throwable ignored) {
+                }
+                return false;
+            }
+        });
         return tv;
+    }
+
+    /** 复用豆包自己的按键反馈：KeyboardJni.PlayKeyClick(KeySound.KEYBOARD=2, KeyVibrate.STANDARD=1)，
+     *  会按豆包的键盘声音/震动设置以及铃声模式来响/震，和普通字母键一致。 */
+    private static void playKeyFeedback() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return;
+            Method m = playKeyClickMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("PlayKeyClick", int.class, int.class);
+                m.setAccessible(true);
+                playKeyClickMethod = m;
+            }
+            m.invoke(null, 2, 1);
+        } catch (Throwable t) {
+            if (cfgDebug) HeLog.f("ERR", "按键反馈调用失败: " + t);
+        }
     }
 
     private static void chooseCandidateFromOverlay(int index) {
