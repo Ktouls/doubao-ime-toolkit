@@ -289,6 +289,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
             hookCandidateBar(keyboard);
             hookKeyEvents(keyboard);
+            hookKeyboardSwitch(keyboard);
             hookMoreCandidatePanel(keyboard);
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
@@ -1200,6 +1201,30 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 切到数字/符号/手写等别的键盘时（switchKeyboard / setInputMode）隐藏覆盖键。 */
+    private static void hookKeyboardSwitch(Class<?> keyboard) {
+        try {
+            for (final String name : new String[]{"switchKeyboard", "setInputMode"}) {
+                XposedBridge.hookAllMethods(keyboard, name, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            hideOverlay();
+                            if (cfgDebug) {
+                                HeLog.f("OVERLAY", name + " args="
+                                        + (param.args != null ? java.util.Arrays.toString(param.args) : ""));
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            HeLog.f("INIT", "键盘切换 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "键盘切换 Hook 失败: " + t);
+        }
+    }
+
     /** 展开候选栏（更多候选面板）时立刻隐藏覆盖键；收起后由新快照再决定显示。 */
     private static void hookMoreCandidatePanel(Class<?> keyboard) {
         try {
@@ -1410,12 +1435,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 overlayBtn2 = makeOverlayButton(parent.getContext(), "2", 1);
                 overlayBtn3 = makeOverlayButton(parent.getContext(), "3", 2);
             }
-            if (overlayBtn2.getParent() == null) {
-                parent.addView(overlayBtn2, new android.view.ViewGroup.LayoutParams(1, 1));
-            }
-            if (overlayBtn3.getParent() == null) {
-                parent.addView(overlayBtn3, new android.view.ViewGroup.LayoutParams(1, 1));
-            }
+            // 深浅色切换/皮肤重建时 KeyboardView 的 parent 可能整个换新，
+            // 旧 parent 还引用着覆盖键（getParent 非空）→ 必须显式改挂到当前 parent。
+            ensureOverlayAttached(parent, overlayBtn2);
+            ensureOverlayAttached(parent, overlayBtn3);
             int kw = kb.getWidth(), kh = kb.getHeight();
             if (kw <= 0 || kh <= 0) return;
             // 底排键位置随「键盘高度」设置线性变化（实测 KeyboardView 高度 h=858 与 h=1313）：
@@ -1437,6 +1460,22 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             HeLog.f("ERR", "覆盖按钮更新失败: " + t);
+        }
+    }
+
+    private static void ensureOverlayAttached(android.view.ViewGroup parent, android.view.View btn) {
+        if (btn == null || parent == null) return;
+        android.view.ViewParent cur = btn.getParent();
+        if (cur == parent) return;
+        try {
+            if (cur instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) cur).removeView(btn);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            parent.addView(btn, new android.view.ViewGroup.LayoutParams(1, 1));
+        } catch (Throwable ignored) {
         }
     }
 
