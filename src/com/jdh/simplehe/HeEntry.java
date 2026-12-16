@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log8。
+ * 简单鹤音形挂载 3.8-log9。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -236,7 +236,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log8 | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log9 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -821,7 +821,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (total >= cap) break;
             String word = words[j];
             if (word == null || word.isEmpty()) continue;
-            if (containsWord(buf, total, word)) continue;
+            // 只跟“简单鹤自己那几格”去重；豆包自己的重复项（如 表情图「😊mua」与普通「mua」文字相同、
+            // kind 不同）必须保留，否则 kind=2 的表情包入口会被当重复词删掉（3.8-log9 单版复现消失的原因）。
+            if (containsRange(buf, ownStart, ownStart + own, word)) continue;
             buf[total] = word;
             origIdx[total] = j;
             total++;
@@ -967,6 +969,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static boolean containsWord(String[] arr, int count, String target) {
         for (int i = 0; i < count; i++) {
+            if (target.equals(arr[i])) return true;
+        }
+        return false;
+    }
+
+    /** 在 buf[from,to) 范围内查找 target，用于只对简单鹤段去重。 */
+    private static boolean containsRange(String[] arr, int from, int to, String target) {
+        for (int i = Math.max(0, from); i < Math.min(to, arr.length); i++) {
             if (target.equals(arr[i])) return true;
         }
         return false;
