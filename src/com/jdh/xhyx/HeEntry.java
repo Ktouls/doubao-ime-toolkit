@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log6（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log7（xhyx：完整版方案 + flypy 官方手机码表）。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -65,6 +65,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static final int ARG_WORDS = 2;
     private static final int ARG_AUX_1 = 3;
     private static final int ARG_AUX_2 = 4;
+    /** args[5]=originalText 数组（表情包入口点击时 showEmojiView 用的搜索词）。 */
+    private static final int ARG_AUX_3 = 5;
     private static final int ARG_CODE = 6;
     /** 渲染类型数组：决定每格渲染成哪种 View（9=手写找字图标+文字），此前一直漏同步。 */
     private static final int ARG_RENDER_TYPE = 7;
@@ -231,7 +233,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log6 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log7 xhyx | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -753,6 +755,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
         syncAuxArray(args, ARG_AUX_1, origIdx, shown.length);
         syncAuxArray(args, ARG_AUX_2, origIdx, shown.length);
+        syncAuxArray(args, ARG_AUX_3, origIdx, shown.length);
         // args[7] 是渲染类型数组（9=手写找字 View），决定每格画成什么控件。
         // 必须和文字/辅助串一样按 origIdx 搬家，否则功能格的 type=9 留在旧物理格位，
         // 与搬到新位置的"手写找字"文字脱钩 → 手图标粘到简单鹤词上。
@@ -766,6 +769,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
         lastPaint = new Paint(code, shown, own, engineFirst);
         if (cfgDebug) {
+            HeLog.f("DIAG", "编码=" + code + " 来源kind=" + joinInt(args, ARG_RENDER_TYPE, 14)
+                    + " 来源id=" + joinInt(args, ARG_IDS, 14)
+                    + " 来源overall=" + joinInt(args, 9, 14)
+                    + " 来源flag=" + joinInt(args, ARG_TYPES, 14)
+                    + " 原词=" + joinList(words, 14)
+                    + " 显示=" + joinList(shown, 14));
             HeLog.f("SNAP", "编码=" + code + " 精确=" + exact + " 模式=" + lastMode
                     + " 简单鹤" + own + "格=" + joinList(mine, 8)
                     + " 豆包" + words.length + "格首=" + engineSnap
@@ -812,6 +821,18 @@ public final class HeEntry implements IXposedHookLoadPackage {
         int[] copy = new int[total];
         if (total > 0) copy[0] = 1;   // 简单鹤置顶首选高亮
         args[ARG_TYPES] = copy;
+    }
+
+    /** 调试：把 args[idx] 里的 int[] 前 n 项拼成字符串。 */
+    private static String joinInt(Object[] args, int idx, int n) {
+        if (args == null || args.length <= idx || !(args[idx] instanceof int[])) return "-";
+        int[] a = (int[]) args[idx];
+        StringBuilder sb = new StringBuilder("[");
+        int m = Math.min(a.length, n);
+        for (int i = 0; i < m; i++) { if (i > 0) sb.append('|'); sb.append(a[i]); }
+        if (a.length > m) sb.append("|…+").append(a.length - m);
+        sb.append(']');
+        return sb.toString();
     }
 
     /** 日志用：把候选数组拼成 [a | b | c | …+N]，最多 max 项。 */
@@ -1007,7 +1028,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
             String idText = (ids != null && index >= 0 && index < ids.length) ? String.valueOf(ids[index]) : "未记录";
             String typeText = (types != null && index >= 0 && index < types.length) ? String.valueOf(types[index]) : "未记录";
             boolean overThreshold = held >= 0 && longPressTimeout > 0 && held >= longPressTimeout;
+            int kind = args.length > 0 && args[0] instanceof Integer ? (Integer) args[0] : -99;
+            int overall = args.length > 2 && args[2] instanceof Integer ? (Integer) args[2] : -99;
+            String origText = args.length > 4 && args[4] instanceof String ? (String) args[4] : "";
+            String commitText = args.length > 6 && args[6] instanceof String ? (String) args[6] : "";
             HeLog.f("TAP", "编码=" + code + " 格" + index
+                    + " kind=" + kind + " overall=" + overall
+                    + " 显示=[" + engineWord + "] 原文=[" + origText + "] commit=[" + commitText + "]"
                     + " 按住=" + (held < 0 ? "DOWN未捕获" : held + "ms")
                     + " 阈值=" + longPressTimeout + "ms"
                     + " id=" + idText + " type=" + typeText
