@@ -193,6 +193,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile String clickOrigin = "";
     private static volatile String clickTarget = "";
     private static volatile long clickAt;
+    /** 覆盖键/劫持重放期间强制指定的对齐词（null/空=用当前格显示词）。 */
+    private static volatile String forcedClickTarget = "";
     private static volatile boolean spaceArmed;
     private static volatile long spaceAt;
     private static volatile int lastMode = -1;
@@ -1759,60 +1761,87 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static void invokeNativeClick(int index, String code, String word) {
-        // native onCandidateBarItemButtonUp 对第 9/10 个槽(id 8/9)会走特殊候选分支不提交，
-        // 这两格改为直接调 doCommitWithTextResult（内部就是 executeCommit）上屏显示词。
-        if (index == 8 || index == 9) {
-            try {
-                Class<?> kc = keyboardClassRef;
-                Object[] tpl = execCommitTemplate;
-                if (kc != null && tpl != null && tpl.length >= 9) {
-                    Object[] a = tpl.clone();
-                    a[0] = word;
-                    if (a[3] instanceof CharSequence) a[3] = "";
-                    if (a[4] instanceof CharSequence) a[4] = word;
-                    Method em = null;
-                    for (Method mm : kc.getDeclaredMethods()) {
-                        if ("executeCommit".equals(mm.getName()) && mm.getParameterTypes().length == 9) {
-                            em = mm;
-                            break;
-                        }
-                    }
-                    if (em != null) {
-                        em.setAccessible(true);
-                        selfInvokingCandidate = true;
-                        try {
-                            em.invoke(null, a);
-                        } finally {
-                            selfInvokingCandidate = false;
-                        }
-                        if (cfgDebug) HeLog.f("OVERLAY", "直接提交 index=" + index + " 词=[" + word + "] via template executeCommit");
-                        return;
-                    }
+        // 1.5.10 原生 onCandidateBarItemButtonUp 对第 9/10 格(idx 8/9)不会真正提交，也不清编码；
+        // 之前直接调 executeCommit 模板虽然能把字面词上屏，但豆包引擎的预编辑/候选状态还停在旧编码
+        // (ofyu) 上，之后打字会接在 ofyu 后面(变成 ofyuofyu)。这两格改为借一个能正常提交的槽位
+        // 走完整原生点击流程，提交文本通过 forcedClickTarget 对齐成用户看到的显示词，编码随之正常清空。
+        int replayIdx = index;
+        boolean adapted = (index == 8 || index == 9);
+        if (adapted) {
+            replayIdx = -1;
+            String[] shown = null;
+            Paint p = lastPaint;
+            if (p != null && p.shown != null) shown = p.shown;
+            else if (barWords != null) shown = barWords;
+            if (shown != null) {
+                for (int j = 0; j < Math.min(8, shown.length); j++) {
+                    String s = shown[j];
+                    if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = j; break; }
                 }
-            } catch (Throwable t) {
-                HeLog.f("ERR", "直接提交失败 index=" + index + " : " + t);
             }
+            if (replayIdx < 0) replayIdx = 0;
+            forcedClickTarget = word;
+            clickTarget = word;
+            clickOrigin = "";
+            clickAt = System.currentTimeMillis();
         }
+        boolean invoked = false;
         try {
             Method m = candUpMethodRef;
             Class<?> kc = keyboardClassRef;
-            if (m == null || kc == null) return;
-            Method getInst = kc.getDeclaredMethod("getKeyboardJni");
-            getInst.setAccessible(true);
-            Object inst = getInst.invoke(null);
-            Object[] a = buildCandidateUpArgs(code, index, word);
-            selfInvokingCandidate = true;
-            try {
-                m.invoke(inst, a);
-            } finally {
-                selfInvokingCandidate = false;
-            }
-            if (cfgDebug) {
-                HeLog.f("OVERLAY", "重放候选点击 index=" + index + " 码=" + code + " 词=[" + word + "] 成功 args="
-                        + java.util.Arrays.toString(a));
+            if (m != null && kc != null) {
+                Method getInst = kc.getDeclaredMethod("getKeyboardJni");
+                getInst.setAccessible(true);
+                Object inst = getInst.invoke(null);
+                Object[] a = buildCandidateUpArgs(code, replayIdx, word);
+                selfInvokingCandidate = true;
+                try {
+                    m.invoke(inst, a);
+                    invoked = true;
+                } finally {
+                    selfInvokingCandidate = false;
+                    if (adapted) forcedClickTarget = "";
+                }
+                if (cfgDebug) {
+                    HeLog.f("OVERLAY", "重放候选点击 index=" + index + (adapted ? "(改用格" + replayIdx + ")" : "")
+                            + " 码=" + code + " 词=[" + word + "] 成功 args="
+                            + java.util.Arrays.toString(a));
+                }
             }
         } catch (Throwable t) {
+            if (adapted) forcedClickTarget = "";
             HeLog.f("ERR", "重放候选点击失败 index=" + index + " 词=" + word + " : " + t);
+        }
+        if (invoked || !adapted) return;
+        // 兜底：重放失败时仍用 executeCommit 模板直接提交（至少词能上屏）
+        try {
+            Class<?> kc = keyboardClassRef;
+            Object[] tpl = execCommitTemplate;
+            if (kc != null && tpl != null && tpl.length >= 9) {
+                Object[] a = tpl.clone();
+                a[0] = word;
+                if (a[3] instanceof CharSequence) a[3] = "";
+                if (a[4] instanceof CharSequence) a[4] = word;
+                Method em = null;
+                for (Method mm : kc.getDeclaredMethods()) {
+                    if ("executeCommit".equals(mm.getName()) && mm.getParameterTypes().length == 9) {
+                        em = mm;
+                        break;
+                    }
+                }
+                if (em != null) {
+                    em.setAccessible(true);
+                    selfInvokingCandidate = true;
+                    try {
+                        em.invoke(null, a);
+                    } finally {
+                        selfInvokingCandidate = false;
+                    }
+                    if (cfgDebug) HeLog.f("OVERLAY", "回退直接提交 index=" + index + " 词=[" + word + "] via template executeCommit");
+                }
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "直接提交失败 index=" + index + " : " + t);
         }
     }
 
@@ -2060,7 +2089,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         // 注入格可能出现 args[3] 是显示文字、native 实际提交同 id 豆包原词（如 ⑩ → 欧飞）；
         // 由 executeCommit 等上屏出口统一对齐成显示词。
         clickOrigin = engineWord;
-        clickTarget = shownWord;
+        clickTarget = (forcedClickTarget != null && !forcedClickTarget.isEmpty()) ? forcedClickTarget : shownWord;
         clickAt = System.currentTimeMillis();
         if (cfgDebug) {
             HeLog.f("CLICK", "编码=" + code + " 格" + index + " 显示[" + shownWord
