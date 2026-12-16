@@ -1670,8 +1670,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
-        // 字号按键盘高缩放（skin size 57，实测 h=858→约114px、h=1313→约174px）
-        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.1329f : 0f;
+        // 字号按键盘高缩放（skin size 57；qihei 比原生字母字形更宽厚，
+        // 实测按 0.106*h 缩放后数字的视觉大小/宽度与原键字母一致：h=858→约91px）
+        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.106f : 0f;
         for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
             if (v == null) continue;
             try {
