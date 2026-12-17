@@ -1275,6 +1275,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                 String s1 = (String) a[0], s2 = (String) a[1];
                                 if (s1.isEmpty() && s2.isEmpty()) {
                                     if (lastPaint != null || barWords != null) {
+                                        // 必须先清 barWords：desiredOverlayCount 在 lastPaint==null 时会退回用 barWords，
+                                        // 不清的话清空编码后仍按旧候选数显示覆盖键。
+                                        barWords = null;
+                                        barCode = "";
+                                        origWords = null;
                                         clearExact();
                                         logOverlayState("hide updateComposition空编码");
                                     }
