@@ -304,6 +304,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             hookCandidateBar(keyboard);
             hookKeyEvents(keyboard);
             hookKeyboardSwitch(keyboard);
+            hookUpdateComposition(keyboard);
             hookMoreCandidatePanel(keyboard);
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
@@ -1367,6 +1368,40 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 编码被清空（删完最后一个字等）时豆包会调 updateComposition("",""…)：借此收起覆盖键。 */
+    private static void hookUpdateComposition(Class<?> keyboard) {
+        try {
+            int n = 0;
+            for (final Method m : keyboard.getDeclaredMethods()) {
+                if (!"updateComposition".equals(m.getName())) continue;
+                if (m.getParameterTypes().length < 2) continue;
+                if (m.getParameterTypes()[0] != String.class || m.getParameterTypes()[1] != String.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object[] a = param.args;
+                            if (a != null && a.length >= 2 && a[0] instanceof String && a[1] instanceof String) {
+                                String s1 = (String) a[0], s2 = (String) a[1];
+                                if (s1.isEmpty() && s2.isEmpty()) {
+                                    if (lastPaint != null || barWords != null) {
+                                        clearExact();
+                                        logOverlayState("hide updateComposition空编码");
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            if (cfgDebug) HeLog.f("INIT", "编码清空 Hook 已安装 数量=" + n);
+        } catch (Throwable t) {
+            HeLog.f("ERR", "编码清空 Hook 失败: " + t);
+        }
+    }
+
     /** 展开候选栏（更多候选面板）时立刻隐藏覆盖键；收起后由新快照再决定显示。 */
     private static void hookMoreCandidatePanel(Class<?> keyboard) {
         try {
@@ -1594,17 +1629,6 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     requestOverlayUpdate(expect);
                     return;
                 }
-                if (overlayShownCount >= 2) {
-                    // 删完最后一个字时豆包不再发候选快照（lastPaint 残留 → 覆盖键留在空输入框上）。
-                    // 这里拿 InputConnection 光标前文本核对一下：已经不以当前编码结尾就收起。
-                    int chk = inputCodeStillThere();
-                    if (chk == 0) {
-                        logOverlayState("hide 输入框已无编码 lastPaint="
-                                + (lastPaint != null ? lastPaint.code : "-"));
-                        requestOverlayUpdate(0);
-                        return;
-                    }
-                }
                 if (overlayShownCount >= 2 && uiHandler != null) {
                     // 顺便每 300ms 重新贴一次（键盘高度/大小调节后自动跟上）
                     applyOverlayNow();
@@ -1613,31 +1637,6 @@ public final class HeEntry implements IXposedHookLoadPackage {
             }
         }
     };
-
-    /** 光标前文本是否仍包含当前编码：1=是/拿不到(不拦)，0=不是，-1=跳过。 */
-    private static int inputCodeStillThere() {
-        try {
-            Paint p = lastPaint;
-            if (p == null || p.code == null) return -1;
-            String want = normalizeCode(p.code);
-            if (want.isEmpty()) return -1;
-            Class<?> kc = keyboardClassRef;
-            if (kc == null) return -1;
-            Method gs = kc.getDeclaredMethod("getService");
-            gs.setAccessible(true);
-            Object svc = gs.invoke(null);
-            if (!(svc instanceof android.inputmethodservice.InputMethodService)) return -1;
-            android.view.inputmethod.InputConnection ic =
-                    ((android.inputmethodservice.InputMethodService) svc).getCurrentInputConnection();
-            if (ic == null) return -1;
-            CharSequence before = ic.getTextBeforeCursor(want.length() + 2, 0);
-            if (before == null) return -1;
-            String norm = normalizeCode(before.toString());
-            return norm.endsWith(want) ? 1 : 0;
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
@@ -1654,6 +1653,33 @@ public final class HeEntry implements IXposedHookLoadPackage {
             });
         } catch (Throwable ignored) {
         }
+    }
+
+    private static volatile int cachedLayoutStyle = -1;
+    private static volatile long cachedLayoutStyleAt;
+
+    /** 豆包「26键 键盘布局」：0 数字符号键合并 / 1 数字符号键分开 / 2 逗句号键分开。 */
+    private static int kbdLayoutStyle(android.content.Context ctx) {
+        long now = System.currentTimeMillis();
+        if (cachedLayoutStyle >= 0 && now - cachedLayoutStyleAt < 1000) return cachedLayoutStyle;
+        int v = 0;
+        try {
+            if (ctx != null) {
+                // R.string.xxx_number_symbol_key_style（1.5.10 固定 id）
+                String key = ctx.getString(2131821261);
+                Class<?> sc = Class.forName("com.bytedance.android.input.common.SettingsConfigNext", false, ctx.getClassLoader());
+                Method d = sc.getDeclaredMethod("d", String.class);
+                d.setAccessible(true);
+                Object o = d.invoke(null, key);
+                if (o instanceof Integer) v = (Integer) o;
+            }
+        } catch (Throwable t) {
+            if (cfgDebug) HeLog.throttled("STYLEERR", "读取键盘布局样式失败: " + t);
+        }
+        if (v < 0 || v > 2) v = 0;
+        cachedLayoutStyle = v;
+        cachedLayoutStyleAt = now;
+        return v;
     }
 
     private static void applyOverlayNow() {
@@ -1709,21 +1735,33 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int fullH = Math.max(48, rowBottom - rowTop);
             int cy = rowTop + fullH / 2;
             // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
-            // 逗号键宽 110（1200 宽时 0.0917），双英键宽 113（0.0942），圆角半径≈18（0.123×bh）。
-            // 覆盖键直接取原键大小，做到完全覆盖、圆角一致。
+            // 三种「26键 键盘布局」底排键位置/宽度不同（1200 宽实测）：
+            //   0 数字符号键合并：，。键 251..360(110) 双英 822..934(113)
+            //   1 数字符号键分开：符号16..157 123 174..296 ，313..414(102) 双英786..918(133)
+            //   2 逗句号键分开：  符号16..157 123 174..295 ，312..413(102) 。785..886(102) 双英903..1025
+            // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
+            int layoutStyle = kbdLayoutStyle(kb.getContext());
             int bh = Math.max(44, fullH - 9);
-            int bw2 = Math.max(44, Math.round(kw * 0.0917f));
-            int bw3 = Math.max(44, Math.round(kw * 0.0942f));
-            // 2 键（逗号键）实机右移 2px 对齐原键中心（用户反馈偏左一点点）；3 键保持。
-            layoutOverlayPx(overlayBtn2, kb, (int) (kw * 0.2546) + 2, cy, bw2, bh);
-            layoutOverlayPx(overlayBtn3, kb, (int) (kw * 0.7317), cy, bw3, bh);
+            int cx2, bw2, cx3, bw3;
+            if (layoutStyle == 2) {
+                cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
+                cx3 = Math.round(kw * 0.6963f); bw3 = Math.max(44, Math.round(kw * 0.0850f));
+            } else if (layoutStyle == 1) {
+                cx2 = Math.round(kw * 0.3029f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
+                cx3 = Math.round(kw * 0.7100f); bw3 = Math.max(44, Math.round(kw * 0.1108f));
+            } else {
+                cx2 = Math.round(kw * 0.2546f) + 2; bw2 = Math.max(44, Math.round(kw * 0.0917f));
+                cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
+            }
+            layoutOverlayPx(overlayBtn2, kb, cx2, cy, bw2, bh);
+            layoutOverlayPx(overlayBtn3, kb, cx3, cy, bw3, bh);
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
             logOverlayState("show count=" + count + " attached2=" + (overlayBtn2.getParent() == parent)
                     + " attached3=" + (overlayBtn3.getParent() == parent)
                     + " vis2=" + overlayBtn2.getVisibility() + " vis3=" + overlayBtn3.getVisibility()
-                    + " kw=" + kw + " kh=" + kh + " board=" + currentBoardType());
+                    + " kw=" + kw + " kh=" + kh + " board=" + currentBoardType() + " style=" + layoutStyle);
             if (uiHandler != null) {
                 uiHandler.removeCallbacks(overlayWatchdog);
                 uiHandler.postDelayed(overlayWatchdog, 300);
