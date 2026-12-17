@@ -1628,7 +1628,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
             int rowBottom = kh - 20 + 3;
             int fullH = Math.max(48, rowBottom - rowTop);
-            int cy = rowTop + fullH / 2;
+            float cy = rowTop + fullH / 2f + 2.5f;
             // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
             // 三种「26键 键盘布局」底排键位置/宽度不同（1200 宽实测）：
             //   0 数字符号键合并：，。键 251..360(110) 双英 822..934(113)
@@ -1636,7 +1636,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   2 逗句号键分开：  符号16..157 123 174..295 ，312..413(102) 。785..886(102) 双英903..1025
             // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
             int layoutStyle = kbdLayoutStyle(kb.getContext());
-            int bh = Math.max(44, fullH - 9);
+            int bh = Math.max(44, fullH - 11);
             int cx2, bw2, cx3, bw3;
             if (layoutStyle == 2) {
                 cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
@@ -1645,7 +1645,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 cx2 = Math.round(kw * 0.3029f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
                 cx3 = Math.round(kw * 0.7100f); bw3 = Math.max(44, Math.round(kw * 0.1108f));
             } else {
-                cx2 = Math.round(kw * 0.2546f) + 2; bw2 = Math.max(44, Math.round(kw * 0.0917f));
+                cx2 = Math.round(kw * 0.2546f) + 1; bw2 = Math.max(44, Math.round(kw * 0.0933f));
                 cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
             }
             layoutOverlayPx(overlayBtn2, kb, cx2, cy, bw2, bh);
@@ -1683,15 +1683,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static void layoutOverlayPx(android.view.View btn, android.view.View kb,
-                                        int cxLocal, int cyLocal, int bw, int bh) {
+                                        int cxLocal, float cyLocal, int bw, int bh) {
         android.view.ViewGroup.LayoutParams lp = btn.getLayoutParams();
         if (lp != null) {
             lp.width = bw;
             lp.height = bh;
             btn.setLayoutParams(lp);
         }
-        int cx = kb.getLeft() + cxLocal;
-        int cy = kb.getTop() + cyLocal;
+        float cx = kb.getLeft() + cxLocal;
+        float cy = kb.getTop() + cyLocal;
         btn.setX(cx - bw / 2f);
         btn.setY(cy - bh / 2f);
         try {
