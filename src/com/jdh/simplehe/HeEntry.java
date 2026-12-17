@@ -264,8 +264,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (lp == null || !TARGET.equals(lp.packageName)) return;
-        // 仅在豆包输入法主进程挂载，避免子进程重复加载词库
-        if (lp.processName != null && !TARGET.equals(lp.processName)) return;
+        // 主进程挂全部 Hook；设置页是独立进程 com...:Setting，只挂「关于」页的 23 互换开关
+        boolean mainProc = lp.processName == null || TARGET.equals(lp.processName);
+        boolean settingProc = lp.processName != null && lp.processName.endsWith(":Setting");
+        if (!mainProc && !settingProc) return;
+        if (settingProc) {
+            HeLog.initAndReport("INIT");
+            HeLog.f("INIT", "设置进程(:Setting) 挂载关于页开关");
+            hookAboutSwapSetting(lp.classLoader);
+            return;
+        }
 
         HeLog.initAndReport("INIT");
         loadConfig();
@@ -321,6 +329,170 @@ public final class HeEntry implements IXposedHookLoadPackage {
         hookImeLifecycle(lp.classLoader);
         installTypefaceCache(lp.classLoader);
         hookLoginForceSms(lp.classLoader);
+        hookAboutSwapSetting(lp.classLoader);
+    }
+
+    private static volatile boolean overlaySwapApplied = false;
+    private static volatile boolean overlaySwapAppliedInit = false;
+
+    private static android.content.Context appCtx() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof android.content.Context) return (android.content.Context) app;
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                Object a2 = at.getField("mInitialApplication").get(thread);
+                if (a2 instanceof android.content.Context) return (android.content.Context) a2;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static volatile boolean swap23Cached = false;
+    private static volatile long swap23Mtime = -1;
+
+    /** 覆盖键 23 互换（默认 false：左2右3；true：左3右2），存应用 files 目录 jdh_swap23（跨 :Setting/主进程）。 */
+    private static boolean isSwap23Enabled() {
+        try {
+            android.content.Context c = appCtx();
+            if (c == null) return swap23Cached;
+            java.io.File f = new java.io.File(c.getFilesDir(), "jdh_swap23");
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != swap23Mtime) {
+                swap23Mtime = mt;
+                if (mt == 0L) { swap23Cached = false; return false; }
+                byte[] b = new byte[4];
+                int n;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) { n = in.read(b); }
+                swap23Cached = n > 0 && b[0] == '1';
+            }
+            return swap23Cached;
+        } catch (Throwable ignored) {
+            return swap23Cached;
+        }
+    }
+
+    private static void setSwap23Enabled(android.content.Context ctx, boolean v) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "jdh_swap23");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(v ? '1' : '0');
+            }
+            swap23Cached = v;
+            swap23Mtime = f.lastModified();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static android.view.View findVersionItem(android.view.View v) {
+        try {
+            if (v.getClass().getName().contains("OListItem")) return v;
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    android.view.View r = findVersionItem(g.getChildAt(i));
+                    if (r != null) return r;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 在豆包输入法「设置-关于」版本项下面插入一张原生卡片样式的「覆盖键 23 互换」开关。 */
+    private static void hookAboutSwapSetting(final ClassLoader loader) {
+        try {
+            Class<?> af = Class.forName("com.bytedance.android.input.fragment.settings.AboutFragment", false, loader);
+            HeLog.f("INIT", "关于页 Hook(AboutFragment) 已挂载");
+            XposedBridge.hookAllMethods(af, "onCreateView", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object r = param.getResult();
+                        if (!(r instanceof android.view.View)) return;
+                        final android.view.View root = (android.view.View) r;
+                        final android.content.Context ctx = root.getContext();
+                        android.view.View anchor = root.findViewById(2131362542);
+                        if (anchor == null) anchor = findVersionItem(root);
+                        if (anchor == null || !(anchor.getParent() instanceof android.view.ViewGroup)) return;
+                        final android.view.ViewGroup parent = (android.view.ViewGroup) anchor.getParent();
+                        if (parent.findViewWithTag("jdh_swap_row") != null) return;
+
+                        float d = ctx.getResources().getDisplayMetrics().density;
+                        boolean dark = (ctx.getResources().getConfiguration().uiMode
+                                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+
+                        android.widget.LinearLayout card = new android.widget.LinearLayout(ctx);
+                        card.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        card.setTag("jdh_swap_row");
+                        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                        bg.setColor(dark ? 0xFF2B2B2B : 0xFFFFFFFF);
+                        bg.setCornerRadius(16f * d);
+                        card.setBackground(bg);
+                        int padH = Math.round(20f * d), padV = Math.round(14f * d);
+                        card.setPadding(padH, padV, padH, padV);
+
+                        android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
+                        col.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        android.widget.TextView title = new android.widget.TextView(ctx);
+                        title.setText("覆盖键 23 互换");
+                        title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+                        title.setTextColor(dark ? 0xFFEAEAEA : 0xFF1A1A1A);
+                        col.addView(title);
+                        android.widget.TextView sub = new android.widget.TextView(ctx);
+                        sub.setText("左3右2（中英键选2、逗号键选3），默认关闭为左2右3");
+                        sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+                        sub.setTextColor(dark ? 0xFFAAAAAA : 0xFF8A8A8A);
+                        sub.setPadding(0, Math.round(3f * d), 0, 0);
+                        col.addView(sub);
+                        card.addView(col, new android.widget.LinearLayout.LayoutParams(0,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                        final android.widget.Switch sw = new android.widget.Switch(ctx);
+                        sw.setChecked(isSwap23Enabled());
+                        try {
+                            sw.setTrackTintList(new android.content.res.ColorStateList(
+                                    new int[][]{{android.R.attr.state_checked}, {}},
+                                    new int[]{0xFF5B7FF4, 0xFFD0D3D8}));
+                            sw.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
+                        } catch (Throwable ignored) {
+                        }
+                        sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                            setSwap23Enabled(ctx, isChecked);
+                            overlaySwapApplied = !isChecked;
+                            try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
+                        });
+                        card.addView(sw);
+
+                        int idx = parent.indexOfChild(anchor);
+                        android.view.ViewGroup.LayoutParams alp = anchor.getLayoutParams();
+                        if (parent instanceof android.widget.LinearLayout && alp instanceof android.widget.LinearLayout.LayoutParams) {
+                            android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                            lp.leftMargin = ((android.widget.LinearLayout.LayoutParams) alp).leftMargin;
+                            lp.rightMargin = ((android.widget.LinearLayout.LayoutParams) alp).rightMargin;
+                            lp.topMargin = Math.round(6f * d);
+                            lp.bottomMargin = ((android.widget.LinearLayout.LayoutParams) alp).bottomMargin;
+                            parent.addView(card, idx + 1, lp);
+                        } else {
+                            parent.addView(card, idx + 1);
+                        }
+                        HeLog.f("ABOUT", "已插入 23 互换卡片 parent=" + parent.getClass().getName());
+                    } catch (Throwable t) {
+                        HeLog.f("ERR", "关于页插入 23 互换开关失败: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            HeLog.f("ERR", "挂 AboutFragment 失败: " + t);
+        }
     }
 
     /**
@@ -1710,9 +1882,17 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         + " shown=" + kb.isShown() + " winVis=" + kb.getWindowVisibility());
                 return;
             }
-            if (overlayBtn2 == null) {
-                overlayBtn2 = makeOverlayButton(parent.getContext(), "2", 1);
-                overlayBtn3 = makeOverlayButton(parent.getContext(), "3", 2);
+            boolean swapNow = isSwap23Enabled();
+            if (overlayBtn2 == null || overlaySwapApplied != swapNow) {
+                if (overlayBtn2 != null) {
+                    try { if (overlayBtn2.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) overlayBtn2.getParent()).removeView(overlayBtn2); } catch (Throwable ignored) {}
+                }
+                if (overlayBtn3 != null) {
+                    try { if (overlayBtn3.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) overlayBtn3.getParent()).removeView(overlayBtn3); } catch (Throwable ignored) {}
+                }
+                overlayBtn2 = makeOverlayButton(parent.getContext(), swapNow ? "3" : "2", swapNow ? 2 : 1);
+                overlayBtn3 = makeOverlayButton(parent.getContext(), swapNow ? "2" : "3", swapNow ? 1 : 2);
+                overlaySwapApplied = swapNow;
             }
             // 深浅色切换/皮肤重建时 KeyboardView 的 parent 可能整个换新，
             // 旧 parent 还引用着覆盖键（getParent 非空）→ 必须显式改挂到当前 parent。
