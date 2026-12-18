@@ -218,6 +218,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // ---- 点击判定打点（排查"单击被当成长按"） ----
     /** 按下时刻（onCandidateBarItemButtonDown 捕获），0 表示没捕获到 DOWN。 */
     private static volatile long lastDownAt;
+    private static volatile Method downMethodRef;
     /** 系统长按阈值，来自 ViewConfiguration，受过无障碍"按住延迟"等设置影响。 */
     private static volatile int longPressTimeout = -1;
     /** 本帧候选的 ID / 类型数组（与豆包实际收到的那份一致），用于日志。 */
@@ -2155,16 +2156,27 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 该格是模块注入的简单鹤词，原生无对应候选：借一个能正常提交的原生槽位走原生点击，
             // 提交文本用 forcedClickTarget 对齐成显示词，编码随之正常清空（避免直接 executeCommit 不清编码）。
             replayIdx = -1;
-            String[] shown = null;
-            Paint p = lastPaint;
-            if (p != null && p.shown != null) shown = p.shown;
-            else if (barWords != null) shown = barWords;
-            if (shown != null) {
-                for (int j = 0; j < Math.min(8, shown.length); j++) {
-                    int nj = nativeIndexFor(j);
-                    if (nj < 0) continue;
-                    String s = shown[j];
-                    if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = nj; break; }
+            // 优先在豆包原生候选里找“词等于目标词”的格：这样原生按索引提交的就是正确词，
+            // 不会像之前借到原生格2(买)那样提交单字剩尾段(买gw)。
+            String[] orig = origWords;
+            if (orig != null) {
+                for (int j = 0; j < orig.length; j++) {
+                    if (word.equals(orig[j])) { replayIdx = j; break; }
+                }
+            }
+            // 没找到同名原生格：退而借一个能正常提交的原生槽位，提交文本用 forcedClickTarget 对齐。
+            if (replayIdx < 0) {
+                String[] shown = null;
+                Paint p = lastPaint;
+                if (p != null && p.shown != null) shown = p.shown;
+                else if (barWords != null) shown = barWords;
+                if (shown != null) {
+                    for (int j = 0; j < Math.min(8, shown.length); j++) {
+                        int nj = nativeIndexFor(j);
+                        if (nj < 0) continue;
+                        String s = shown[j];
+                        if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = nj; break; }
+                    }
                 }
             }
             if (replayIdx < 0) replayIdx = 0;
@@ -2186,6 +2198,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 Method getInst = kc.getDeclaredMethod("getKeyboardJni");
                 getInst.setAccessible(true);
                 Object inst = getInst.invoke(null);
+                // 先调原生 Down 注册按下时刻，否则原生 Up 会因 DOWN 时间过旧/为零判定为长按，不提交。
+                if (downMethodRef != null) {
+                    Object[] da = new Object[9];
+                    da[0] = 0; da[1] = replayIdx; da[2] = replayIdx;
+                    da[3] = word; da[4] = ""; da[5] = code; da[6] = word;
+                    da[7] = Boolean.FALSE; da[8] = Boolean.FALSE;
+                    lastDownAt = System.currentTimeMillis();
+                    try { downMethodRef.invoke(inst, da); } catch (Throwable ignored) {}
+                }
                 Object[] a = buildCandidateUpArgs(code, replayIdx, word);
                 selfInvokingCandidate = true;
                 try {
@@ -2323,6 +2344,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 String.class, String.class, String.class, String.class,
                 boolean.class, boolean.class);
         if (down != null) {
+            downMethodRef = down;
             XposedBridge.hookMethod(down, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
