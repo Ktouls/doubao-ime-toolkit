@@ -1141,7 +1141,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         String mineFirst = mine[0];
         if (code.length() == 4 && isHanChar(mineFirst)
                 && words.length > 0 && words[0] != null && !words[0].isEmpty()
-                && !words[0].equals(mineFirst)) {
+                && !words[0].equals(mineFirst)
+                && DictManager.isSingleSecond(appCtx())) {
+            // 仅「单字次选」词库（手心挂接整理）让位；小鹤音形/通用词表等完整首选不入此分支
             demote = true;
         }
 
