@@ -37,8 +37,8 @@ import de.robv.android.xposed.XposedBridge;
 /**
  * 设置页「自定义词库」卡片 UI：
  * <ul>
- *   <li>导入词表：系统文件选择器（SAF）选 手心挂接 ini / 码TAB候选 文本词表。</li>
- *   <li>编辑码表：弹窗手动编辑 码=位次,词（兼容手心挂接格式），保存后重建词库。</li>
+ *   <li>导入词表：系统文件选择器（SAF）选 百度/搜狗/手心短语挂接、Rime词库。</li>
+ *   <li>编辑码表：弹窗手动编辑 码=位次,词 或 Rime 词 编码（空格分隔），保存后重建词库。</li>
  *   <li>清空词库：删除导入/自定义，恢复默认无词库。</li>
  * </ul>
  */
@@ -87,7 +87,7 @@ public final class DictUi {
             statusRef = new WeakReference<>(sub);
 
             TextView hint = new TextView(ctx);
-            hint.setText("导入支持：百度/手心/搜狗短语挂接、Rime词库。");
+            hint.setText("导入支持：百度/搜狗/手心短语挂接、Rime词库。");
             hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             hint.setTextColor(dark ? 0xFF7C7C82 : 0xFF9A9A9F);
             hint.setPadding(0, Math.round(2f * d), 0, 0);
@@ -302,7 +302,7 @@ public final class DictUi {
             it.addCategory(Intent.CATEGORY_OPENABLE);
             it.setType("*/*");
             act.startActivityForResult(it, REQ_IMPORT);
-            toastStatic("请选择手心挂接 .ini 或 码<TAB>候选 词表（会按单字次选整理）");
+            toastStatic("请选择导入百度/搜狗/手心短语挂接、Rime词库格式。");
         } catch (Throwable t) {
             toastStatic("打开文件选择器失败：" + t.getMessage());
         }
@@ -451,9 +451,10 @@ public final class DictUi {
 
             card.addView(dialogTitle(c, d, dark, "手动编辑码表"));
             card.addView(dialogBody(c, d, dark,
-                    "每行一条：编码=位次,词（兼容手心挂接格式）\n"
-                            + "例：vgrf=1,中国人能飞\n"
-                            + "位次从 1 开始（1 最前）；留空保存 = 清空自定义。"));
+                    "每行一条，兼容百度/搜狗/手心短语挂接、Rime词库格式。\n"
+                            + "例：\n"
+                            + "vgrf=1,中国人能飞\n"
+                            + "中国人能飞\tvgrf"));
 
             final EditText et = new EditText(c);
             et.setInputType(InputType.TYPE_CLASS_TEXT
@@ -537,7 +538,7 @@ public final class DictUi {
 
             card.addView(dialogTitle(c, d, dark, "清空词库"));
             card.addView(dialogBody(c, d, dark,
-                    "会删除导入的词表和手动编辑的自定义条目，回到默认无词库（只有豆包原生候选）。"));
+                    "会删除导入的词表和手动编辑的自定义条目，回到豆包原生候选。"));
 
             final Dialog[] holder = new Dialog[1];
             final int gray = dark ? 0xFF8E8E93 : 0xFF8A8A8A;
