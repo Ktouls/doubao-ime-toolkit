@@ -259,8 +259,8 @@ public final class DictManager {
     private static Row parseIniLine(String line, int seq) {
         int eq = line.indexOf('=');
         if (eq <= 0) return null;
-        String code = line.substring(0, eq).trim().toLowerCase(Locale.ROOT);
-        if (code.isEmpty() || code.length() > 16) return null;
+        String code = normCode(line.substring(0, eq).trim());
+        if (code.isEmpty() || code.length() > 32) return null;
         String rest = line.substring(eq + 1).trim();
         int cm = rest.indexOf(',');
         if (cm <= 0) return null;
@@ -283,8 +283,8 @@ public final class DictManager {
         String left = line.substring(0, eq).trim();
         int cm = left.lastIndexOf(',');
         if (cm <= 0) return null;
-        String code = left.substring(0, cm).trim().toLowerCase(Locale.ROOT);
-        if (code.isEmpty() || code.length() > 24) return null;
+        String code = normCode(left.substring(0, cm).trim());
+        if (code.isEmpty() || code.length() > 32) return null;
         int rank;
         try {
             rank = Integer.parseInt(left.substring(cm + 1).trim());
@@ -300,7 +300,7 @@ public final class DictManager {
     private static void parseTabLine(String line, int seq, ArrayList<Row> out) {
         String[] parts = line.split("\t");
         if (parts.length < 2) return;
-        String code = parts[0].trim().toLowerCase(Locale.ROOT);
+        String code = normCode(parts[0].trim());
         if (code.isEmpty() || code.length() > 32) return;
         String rest = parts[1].trim();
         String[] ws = rest.split(" ");
@@ -327,6 +327,19 @@ public final class DictManager {
             return t.indexOf('=') > 0 && t.indexOf(',') > 0;
         }
         return false;
+    }
+
+    /** 编码规范化：转小写，去掉空格/单引号（与 native lookup 去引号/空格再查一致）。 */
+    private static String normCode(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'A' && c <= 'Z') c = (char) (c + 32);
+            if (c == ' ' || c == '\t' || c == '\'' || c == '\u2019' || c == '\u00a0') continue;
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     /** 像编码：小写字母/单引号/空格（兼容 Rime 全拼码），长度 1..24，至少一个字母。 */
@@ -395,7 +408,7 @@ public final class DictManager {
                     }
                 }
                 if (wordFirst) {
-                    String code = right.toLowerCase(Locale.ROOT);
+                    String code = normCode(right);
                     if (code.isEmpty() || code.length() > 32) continue;
                     if (left.isEmpty() || isPlaceholderWord(left)) continue;
                     out.add(new Row(code, 1, i, left));

@@ -1146,7 +1146,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         for (int _i = 0; _i < words.length; _i++) barOrigIdx[_i] = _i;
         origWords = words.clone();
 
-        if (lastMode != MODE_DOUBLE_SPELL) {
+        if (!isSupportedInputMode(lastMode)) {
             resetPartialSelection();
             clearExact();
             return;
@@ -1546,11 +1546,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 自定义词库支持的输入模式：全拼26(kPinyin26=0)、拼音9键(1)、双拼(3)、五笔(6)。 */
+    private static boolean isSupportedInputMode(int mode) {
+        return mode == 0 || mode == 1 || mode == 3 || mode == 6;
+    }
+
     private static boolean isTypingCode(String code) {
         for (int i = 0; i < code.length(); i++) {
             char c = code.charAt(i);
-            if (c >= 'a' && c <= 'z') continue;
-            if (c == '\'') continue;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
+            if (c == '\'' || c == ' ') continue;
             return false;
         }
         return true;
@@ -3046,7 +3051,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " 画面=" + (p == null ? "无" : p.code + "/" + p.shown.length + "格")
                     + " 布防前=" + spaceArmed);
         }
-        if (lastMode != MODE_DOUBLE_SPELL) return;
+        if (!isSupportedInputMode(lastMode)) return;
         Paint paint = lastPaint;
         if (paint == null || paint.shown.length == 0) return;
         // 豆包静态字段 isAsrInput 用过语音后会滞留 true 数分钟（日志 21:12:45~21:13:22 asr=true），
