@@ -170,13 +170,19 @@ public final class HeEntry implements IXposedHookLoadPackage {
         final String code;
         final String[] shown;
         final int own;
+        /** 简单鹤候选在 shown 里的起始下标（四码单字让位时为 1）。 */
+        final int ownStart;
         final String engineFirst;
+        /** 合并格下标 -> 豆包原生候选下标（-1=该格是模块注入的简单鹤词，原生无对应候选）。 */
+        final int[] origIdx;
 
-        Paint(String code, String[] shown, int own, String engineFirst) {
+        Paint(String code, String[] shown, int own, int ownStart, String engineFirst, int[] origIdx) {
             this.code = code;
             this.shown = shown;
             this.own = own;
+            this.ownStart = ownStart;
             this.engineFirst = engineFirst;
+            this.origIdx = origIdx;
         }
 
         String first() {
@@ -190,6 +196,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile String clickOrigin = "";
     private static volatile String clickTarget = "";
     private static volatile long clickAt;
+    /** 覆盖键/劫持重放期间强制指定的对齐词（null/空=用当前格显示词）。 */
+    private static volatile String forcedClickTarget = "";
     private static volatile boolean spaceArmed;
     private static volatile long spaceAt;
     private static volatile int lastMode = -1;
@@ -210,11 +218,48 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // ---- 点击判定打点（排查"单击被当成长按"） ----
     /** 按下时刻（onCandidateBarItemButtonDown 捕获），0 表示没捕获到 DOWN。 */
     private static volatile long lastDownAt;
+    private static volatile Method downMethodRef;
+    /** 最近一次键盘区触摸（用于识别回车键：右下角）。 */
+    private static volatile long lastKbTouchAt;
+    private static volatile float lastKbTouchX, lastKbTouchY;
+    private static volatile int lastKbTouchW, lastKbTouchH;
     /** 系统长按阈值，来自 ViewConfiguration，受过无障碍"按住延迟"等设置影响。 */
     private static volatile int longPressTimeout = -1;
     /** 本帧候选的 ID / 类型数组（与豆包实际收到的那份一致），用于日志。 */
     private static volatile int[] lastIds;
     private static volatile int[] lastTypes;
+
+    // ---- [feat] 候选覆盖键（逗号键上盖「2」，中英键上盖「3」） ----
+    private static volatile java.lang.ref.WeakReference<android.view.View> kbViewRef;
+    private static volatile Class<?> keyboardClassRef;
+    private static volatile Method candUpMethodRef;
+    /** 最近一次真实点候选时的 12 个参数，作为调用 onCandidateBarItemButtonUp 的模板。 */
+    private static volatile Object[] candUpTemplate;
+    private static android.view.View overlayBtn2;
+    private static android.view.View overlayBtn3;
+    private static volatile int overlayShownCount = -1;
+    private static android.os.Handler uiHandler;
+    /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
+    private static volatile String barCode = "";
+    private static volatile String[] barWords;
+    private static volatile int[] barOrigIdx;
+    /** 最近一次快照的豆包原生候选词（merge 前的 args[2]），用于判断某格是否被模块改写过。 */
+    private static volatile String[] origWords;
+    /** 覆盖键/劫持点击自己调用 onCandidateBarItemButtonUp 时置位，避免 onCandidateUp 递归劫持。 */
+    private static volatile boolean selfInvokingCandidate;
+    /** 劫持点击时让回灌的 args[1]/args[2] 用 id=0（普通词候选分支），避开某些 id 被 native 当特殊候选不直接上屏。 */
+    private static volatile boolean hijackUseZeroId;
+    /** 最近一次真实 executeCommit 的参数模板（含 schema 等对象），用于劫持点击直接提交。 */
+    private static volatile Object[] execCommitTemplate;
+    private static volatile Method playKeyClickMethod;
+    private static volatile Method getCurrentKbdTypeMethod;
+    private static volatile Method getKeyboardJniMethod;
+    private static volatile Method hasPreeditMethod;
+    /** 覆盖键当前配色（跟豆包 skin 深浅色）。 */
+    private static volatile int overlayBgColor = 0xFFFFFFFF;
+    private static volatile int overlayPressedColor = 0xFFBDC2C8;
+    private static volatile int overlayTextColor = 0xFF000000;
+    private static volatile android.graphics.Typeface overlayTypeface;
 
     /** 分段选词态：点击候选后若未上屏且剩余编码缩短，说明豆包正处于长句/分段选词，后续尾段交还豆包。 */
     private static volatile int lastSnapshotCodeLen;
@@ -228,8 +273,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (lp == null || !TARGET.equals(lp.packageName)) return;
-        // 仅在豆包输入法主进程挂载，避免子进程重复加载词库
-        if (lp.processName != null && !TARGET.equals(lp.processName)) return;
+        // 主进程挂全部 Hook；设置页是独立进程 com...:Setting，只挂「关于」页的 23 互换开关
+        boolean mainProc = lp.processName == null || TARGET.equals(lp.processName);
+        boolean settingProc = lp.processName != null && lp.processName.endsWith(":Setting");
+        if (!mainProc && !settingProc) return;
+        if (settingProc) {
+            HeLog.initAndReport("INIT");
+            HeLog.f("INIT", "设置进程(:Setting) 挂载关于页开关");
+            hookAboutSwapSetting(lp.classLoader);
+            return;
+        }
 
         HeLog.initAndReport("INIT");
         loadConfig();
@@ -252,12 +305,27 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        startDictLoader();
+        // [常用语接口版] 候选数据改由 native 常用语接口提供（CpNative 虚拟常用语注入，libshell lookup hook）。
+        // 原版内置词库合并注入（startDictLoader -> notifyCandidateBarSnapshot merge）停用：
+        // dict 保持 null，onSnapshot 仍按原版记录快照，其余原版 Hook（点击/空格/回车/覆盖键等）全部保留。
+        // startDictLoader();
 
         try {
             Class<?> keyboard = Class.forName(KEYBOARD_JNI, false, lp.classLoader);
+            keyboardClassRef = keyboard;
+            try {
+                candUpMethodRef = keyboard.getDeclaredMethod("onCandidateBarItemButtonUp",
+                        int.class, int.class, int.class, String.class, String.class, String.class,
+                        String.class, int.class, int.class, boolean.class, boolean.class, Runnable.class);
+                candUpMethodRef.setAccessible(true);
+            } catch (Throwable t) {
+                HeLog.f("ERR", "定位 onCandidateBarItemButtonUp 失败: " + t);
+            }
             hookCandidateBar(keyboard);
             hookKeyEvents(keyboard);
+            hookKeyboardSwitch(keyboard);
+            hookUpdateComposition(keyboard);
+            hookMoreCandidatePanel(keyboard);
             hookSpaceKey(keyboard);
             hookDoCommit(keyboard);
             hookCandidateTouch(keyboard);
@@ -269,7 +337,248 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
 
         hookCommitText(lp.classLoader);
+        hookKeyboardTouch(lp.classLoader);
+        hookImeLifecycle(lp.classLoader);
         installTypefaceCache(lp.classLoader);
+        hookLoginForceSms(lp.classLoader);
+        hookAboutSwapSetting(lp.classLoader);
+    }
+
+    private static volatile boolean overlaySwapApplied = false;
+    private static volatile boolean overlaySwapAppliedInit = false;
+
+    private static android.content.Context appCtx() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof android.content.Context) return (android.content.Context) app;
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                Object a2 = at.getField("mInitialApplication").get(thread);
+                if (a2 instanceof android.content.Context) return (android.content.Context) a2;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static volatile boolean swap23Cached = false;
+    private static volatile long swap23Mtime = -1;
+
+    /** 覆盖键 23 互换（默认 false：左2右3；true：左3右2），存应用 files 目录 jdh_swap23（跨 :Setting/主进程）。 */
+    private static boolean isSwap23Enabled() {
+        try {
+            android.content.Context c = appCtx();
+            if (c == null) return swap23Cached;
+            java.io.File f = new java.io.File(c.getFilesDir(), "jdh_swap23");
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != swap23Mtime) {
+                swap23Mtime = mt;
+                if (mt == 0L) { swap23Cached = false; return false; }
+                byte[] b = new byte[4];
+                int n;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) { n = in.read(b); }
+                swap23Cached = n > 0 && b[0] == '1';
+            }
+            return swap23Cached;
+        } catch (Throwable ignored) {
+            return swap23Cached;
+        }
+    }
+
+    private static void setSwap23Enabled(android.content.Context ctx, boolean v) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "jdh_swap23");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(v ? '1' : '0');
+            }
+            swap23Cached = v;
+            swap23Mtime = f.lastModified();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static android.view.View findVersionItem(android.view.View v) {
+        try {
+            if (v.getClass().getName().contains("OListItem")) return v;
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    android.view.View r = findVersionItem(g.getChildAt(i));
+                    if (r != null) return r;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 在豆包输入法「设置-关于」版本项下面插入一张原生卡片样式的「覆盖键 23 互换」开关。 */
+    private static void hookAboutSwapSetting(final ClassLoader loader) {
+        try {
+            Class<?> af = Class.forName("com.bytedance.android.input.fragment.settings.AboutFragment", false, loader);
+            HeLog.f("INIT", "关于页 Hook(AboutFragment) 已挂载");
+            XposedBridge.hookAllMethods(af, "onCreateView", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object r = param.getResult();
+                        if (!(r instanceof android.view.View)) return;
+                        final android.view.View root = (android.view.View) r;
+                        final android.content.Context ctx = root.getContext();
+                        android.view.View anchor = root.findViewById(2131362542);
+                        if (anchor == null) anchor = findVersionItem(root);
+                        if (anchor == null || !(anchor.getParent() instanceof android.view.ViewGroup)) return;
+                        final android.view.ViewGroup parent = (android.view.ViewGroup) anchor.getParent();
+                        if (parent.findViewWithTag("jdh_swap_row") != null) return;
+
+                        float d = ctx.getResources().getDisplayMetrics().density;
+                        boolean dark = (ctx.getResources().getConfiguration().uiMode
+                                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+
+                        android.widget.LinearLayout card = new android.widget.LinearLayout(ctx);
+                        card.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        card.setTag("jdh_swap_row");
+                        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                        bg.setColor(dark ? 0xFF1F1F1F : 0xFFFFFFFF);
+                        bg.setCornerRadius(16f * d);
+                        card.setBackground(bg);
+                        int padH = Math.round(20f * d), padV = Math.round(14f * d);
+                        card.setPadding(padH, padV, padH, padV);
+
+                        android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
+                        col.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        android.widget.TextView title = new android.widget.TextView(ctx);
+                        title.setText("覆盖键 23 互换");
+                        title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+                        title.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
+                        col.addView(title);
+                        android.widget.TextView sub = new android.widget.TextView(ctx);
+                        sub.setText("左3右2（中英键选2、逗号键选3），默认关闭为左2右3");
+                        sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        sub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
+                        sub.setPadding(0, Math.round(3f * d), 0, 0);
+                        col.addView(sub);
+                        card.addView(col, new android.widget.LinearLayout.LayoutParams(0,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                        final android.view.View sw = DictUi.makeToggleSwitch(ctx, isSwap23Enabled(), dark,
+                                new DictUi.OnToggle() {
+                                    @Override
+                                    public void onToggle(boolean isChecked) {
+                                        setSwap23Enabled(ctx, isChecked);
+                                        overlaySwapApplied = !isChecked;
+                                        try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
+                                    }
+                                });
+                        android.widget.LinearLayout.LayoutParams swlp =
+                                new android.widget.LinearLayout.LayoutParams(
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        swlp.leftMargin = Math.round(8f * d);
+                        card.addView(sw, swlp);
+
+                        int idx = parent.indexOfChild(anchor);
+                        android.view.ViewGroup.LayoutParams alp = anchor.getLayoutParams();
+                        if (parent instanceof android.widget.LinearLayout && alp instanceof android.widget.LinearLayout.LayoutParams) {
+                            android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                            lp.leftMargin = ((android.widget.LinearLayout.LayoutParams) alp).leftMargin;
+                            lp.rightMargin = ((android.widget.LinearLayout.LayoutParams) alp).rightMargin;
+                            lp.topMargin = Math.round(6f * d);
+                            lp.bottomMargin = ((android.widget.LinearLayout.LayoutParams) alp).bottomMargin;
+                            parent.addView(card, idx + 1, lp);
+                        } else {
+                            parent.addView(card, idx + 1);
+                        }
+                        HeLog.f("ABOUT", "已插入 23 互换卡片 parent=" + parent.getClass().getName());
+                        try {
+                            DictUi.attachCard(ctx, parent, card);
+                        } catch (Throwable t) {
+                            HeLog.f("ERR", "附加自定义词库卡片失败: " + t);
+                        }
+                    } catch (Throwable t) {
+                        HeLog.f("ERR", "关于页插入 23 互换开关失败: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            HeLog.f("ERR", "挂 AboutFragment 失败: " + t);
+        }
+    }
+
+    /**
+     * 登录兜底：让豆包输入法检测不到手机里装了豆包 App → 不提示「豆包账号一键登录」，
+     * 只走手机号验证码登录（H5 flow-account）。仅作用于豆包输入法进程。
+     */
+    private static void hookLoginForceSms(ClassLoader loader) {
+        // ① 包管理器检测：DefaultAccountLoginEntryUiService 用
+        //    getActivityInfo(ComponentName("com.larus.nova","com.larus.nova.auth.AccountGroupAuthActivity"))
+        //    判断豆包 App 是否可一键登录；这里对该组件抛 NameNotFoundException（=没装）。
+        try {
+            Class<?> apm = Class.forName("android.app.ApplicationPackageManager", false, loader);
+            final java.util.List<Method> ms = new java.util.ArrayList<>();
+            for (Method mm : apm.getDeclaredMethods()) {
+                if ("getActivityInfo".equals(mm.getName())
+                        && mm.getParameterTypes().length >= 1
+                        && mm.getParameterTypes()[0] == android.content.ComponentName.class) {
+                    ms.add(mm);
+                }
+            }
+            if (!ms.isEmpty()) {
+                XC_MethodHook h = new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object a0 = param.args.length > 0 ? param.args[0] : null;
+                            if (a0 instanceof android.content.ComponentName) {
+                                String cls = ((android.content.ComponentName) a0).getClassName();
+                                if (cls != null && cls.endsWith(".auth.AccountGroupAuthActivity")) {
+                                    param.setThrowable(new android.content.pm.PackageManager.NameNotFoundException(cls));
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                };
+                for (Method mm : ms) {
+                    try { mm.setAccessible(true); XposedBridge.hookMethod(mm, h); } catch (Throwable ignored) {}
+                }
+                HeLog.f("INIT", "登录钩子: 隐藏豆包账号一键登录组件(" + ms.size() + " 个 getActivityInfo 重载)");
+            } else {
+                HeLog.f("ERR", "登录钩子: 未找到 ApplicationPackageManager.getActivityInfo");
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "登录钩子(PM)失败: " + t);
+        }
+        // ② 兜底：强制 xi0.f 的 isGroupAuthAvailable=false（登录入口 UI 的另外几条分支）。
+        try {
+            Class<?> fcls = Class.forName("xi0.f", false, loader);
+            int n = 0;
+            for (Method mm : fcls.getDeclaredMethods()) {
+                if ("a".equals(mm.getName()) && mm.getParameterTypes().length == 5) {
+                    XposedBridge.hookMethod(mm, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object[] a = param.args;
+                                if (a != null && a.length > 2 && a[2] instanceof Boolean) a[2] = Boolean.FALSE;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    n++;
+                }
+            }
+            if (n > 0) HeLog.f("INIT", "登录钩子: 已强制 isGroupAuthAvailable=false");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "登录钩子(f)失败: " + t);
+        }
     }
 
     // =====================================================================
@@ -361,6 +670,83 @@ public final class HeEntry implements IXposedHookLoadPackage {
         loader.setDaemon(true);
         loader.setPriority(Thread.MIN_PRIORITY);
         loader.start();
+    }
+
+    /**
+     * 是否是汉字单字（不含多字词、不含符号）。
+     * 四码时只要简单鹤首选是单字，不论常用还是生僻，一律让位到第 2 位：
+     * 手机上四码打单词远多于单个字，固定位次比"猜它常不常用"更省心。
+     */
+    private static boolean isHanChar(String w) {
+        // 必须按 code point 判断：扩展 B 区及以上的汉字（如 𫵷 U+2BD77）
+        // 在 Java 里一个字符占 2 个 char，String.length() 会是 2。
+        // 早先写成 length()!=1 直接 return false，导致这类字的码永远不触发让位。
+        if (w == null || w.isEmpty()) return false;
+        if (w.codePointCount(0, w.length()) != 1) return false;
+        int c = w.codePointAt(0);
+        return (c >= 0x3400 && c <= 0x4DBF)      // 扩展 A
+                || (c >= 0x4E00 && c <= 0x9FFF)  // 基本区
+                || (c >= 0xF900 && c <= 0xFAFF)  // 兼容汉字
+                || (c >= 0x20000 && c <= 0x323AF); // 扩展 B–H
+    }
+
+    static InputStream openAsset(String asset) {
+        try {
+            ClassLoader cl = HeEntry.class.getClassLoader();
+            if (cl != null) {
+                InputStream in = cl.getResourceAsStream(asset);
+                if (in != null) return in;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.security.ProtectionDomain domain = HeEntry.class.getProtectionDomain();
+            java.security.CodeSource source = domain != null ? domain.getCodeSource() : null;
+            if (source != null && source.getLocation() != null) {
+                File apk = new File(source.getLocation().toURI());
+                if (apk.isFile()) {
+                    java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk);
+                    java.util.zip.ZipEntry e = zip.getEntry(asset);
+                    if (e != null) {
+                        final java.util.zip.ZipFile z = zip;
+                        return new java.io.FilterInputStream(zip.getInputStream(e)) {
+                            @Override
+                            public void close() throws java.io.IOException {
+                                try { super.close(); } finally { z.close(); }
+                            }
+                        };
+                    }
+                    zip.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String[] dirs = {"/data/app", "/data/app-lib", "/mnt/asec"};
+        for (String dir : dirs) {
+            File[] apps = new File(dir).listFiles();
+            if (apps == null) continue;
+            for (File app : apps) {
+                if (!app.getName().contains(MODULE_PKG)) continue;
+                File apk = app.isDirectory() ? new File(app, "base.apk") : app;
+                if (!apk.isFile()) continue;
+                try {
+                    java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk);
+                    java.util.zip.ZipEntry e = zip.getEntry(asset);
+                    if (e != null) {
+                        final java.util.zip.ZipFile z = zip;
+                        return new java.io.FilterInputStream(zip.getInputStream(e)) {
+                            @Override
+                            public void close() throws java.io.IOException {
+                                try { super.close(); } finally { z.close(); }
+                            }
+                        };
+                    }
+                    zip.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     private static InputStream openDict() {
@@ -595,6 +981,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void onSnapshot(Object[] args) {
         snapshotAt = System.currentTimeMillis();
+        // 新候选快照代表真实状态：解除上一次提交/清空时的抑制，
+        // 否则点过覆盖键选词后剩余编码(分段选词)的首个快照会被 suppressed 吞掉，
+        // 导致剩余候选栏在、2/3 却消失。
+        overlaySuppressed = false;
+        barCode = "";
+        barWords = null;
+        barOrigIdx = null;
+        origWords = null;
         if (args == null || args.length <= ARG_MODE) {
             resetPartialSelection();
             clearExact();
@@ -627,6 +1021,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
             clearExact();
             return;
         }
+        // 无论本模块是否注入（长编码/分段/词库外都会放手），都记住候选栏真实内容，
+        // 供覆盖键「2/3」在纯豆包候选状态下也能选第 2/第 3 个。
+        barCode = code;
+        barWords = words.clone();
+        barOrigIdx = new int[words.length];
+        for (int _i = 0; _i < words.length; _i++) barOrigIdx[_i] = _i;
+        origWords = words.clone();
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
@@ -647,54 +1048,76 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        FlatDict currentDict = dict;
-        if (currentDict == null) {
-            clearExact();
-            return;
-        }
-
-        if (code.length() > currentDict.maxCodeLen) {
+        // [常用语接口] 候选来源替换：不再查内置词库 dict；简单鹤候选改由 native 常用语接口提供
+        // （CpNative / libjdhcp.so 在 libshell CommonPhraseDict lookup 注入的虚拟常用语），
+        // 它们已经出现在快照 words 中（渲染类型数组 args[ARG_RENDER_TYPE] == 8 的格）。
+        // 把这些格按原顺序取出作为原版的 mine，之后 merge 的置顶/让位/去重/数组同步、
+        // 空格与点击等全部沿用原版单字次选版（single-only）逻辑。
+        int[] renderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
+                ? (int[]) args[ARG_RENDER_TYPE] : null;
+        Object[] cp = extractCommonPhraseCandidates(words, renderType);
+        String[] mine = cp == null ? null : (String[]) cp[0];
+        int[] mineIdx = cp == null ? null : (int[]) cp[1];
+        if (mine == null || mine.length == 0) {
             clearExact();
             if (cfgDebug) probeLong(code);
             return;
+        }
+        if (code.length() < cfgMinExactLen) {
+            clearExact();
+            return;
+        }
+        if (cfgDebug) {
+            HeLog.throttled("CPMINE", "码=" + code + " 常用语" + mine.length + "格=" + joinList(mine, 8)
+                    + " 原下标=" + joinInts(mineIdx, 8));
         }
 
         int[] ids = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         int[] types = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
 
-        String[] mine;
-        boolean exact;
-        if (currentDict == cacheDict && code.equals(cacheCode) && cacheMine != null) {
-            mine = cacheMine;
-            exact = cacheExact;
-        } else {
-            mine = currentDict.get(code);
-            exact = mine != null;
-            if (!exact) {
-                if (!cfgMergePrefix) {
-                    clearExact();
-                    return;
-                }
-                mine = currentDict.getPrefix(code);
-                if (mine == null) {
-                    clearExact();
-                    return;
-                }
-            } else if (code.length() < cfgMinExactLen) {
-                clearExact();
-                return;
-            }
-            cacheDict = currentDict;
-            cacheCode = code;
-            cacheMine = mine;
-            cacheExact = exact;
-        }
+        merge(args, code, words, mine, mineIdx, ids, types, true);
+    }
 
-        merge(args, code, words, mine, ids, types, exact);
+    /** 常用语候选的渲染类型值（CandidateItemCommonPhraseView，native args[ARG_RENDER_TYPE]==8）。 */
+    private static final int RENDER_TYPE_COMMON_PHRASE = 8;
+
+    /**
+     * [常用语接口] 从候选快照中挑出 native 常用语接口注入的虚拟常用语候选（渲染类型 8 的格），
+     * 按它们在 words 中出现的原顺序提取，返回 {String[] 词, int[] 在 words 中的原下标}；
+     * 等价于原版 dict.get(code) 的 mine 列表 + 原下标（用于 origIdx 映射，保留原生元数据）。
+     * 返回 null 表示本编码没有常用语候选。
+     */
+    private static Object[] extractCommonPhraseCandidates(String[] words, int[] renderType) {
+        if (words == null || renderType == null) return null;
+        int n = Math.min(words.length, renderType.length);
+        String[] tmp = new String[n];
+        int[] idx = new int[n];
+        int cnt = 0;
+        for (int i = 0; i < n; i++) {
+            if (renderType[i] != RENDER_TYPE_COMMON_PHRASE) continue;
+            String w = words[i];
+            if (w == null || w.isEmpty()) continue;
+            tmp[cnt] = w;
+            idx[cnt] = i;
+            cnt++;
+        }
+        if (cnt == 0) return null;
+        String[] mine = cnt == tmp.length ? tmp : Arrays.copyOf(tmp, cnt);
+        int[] mineIdx = cnt == idx.length ? idx : Arrays.copyOf(idx, cnt);
+        return new Object[]{mine, mineIdx};
+    }
+
+    private static String joinInts(int[] a, int n) {
+        if (a == null) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        int m = Math.min(a.length, n);
+        for (int i = 0; i < m; i++) { if (i > 0) sb.append('|'); sb.append(a[i]); }
+        if (a.length > m) sb.append("|…+").append(a.length - m);
+        return sb.append(']').toString();
     }
 
     private static void merge(Object[] args, String code, String[] words, String[] mine,
-                              int[] ids, int[] types, boolean exact) {
+                              int[] mineIdx, int[] ids, int[] types, boolean exact) {
         int[] inRenderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
                 ? ((int[]) args[ARG_RENDER_TYPE]).clone() : null;
         int maxTotal = cfgMaxTotal;
@@ -712,18 +1135,44 @@ public final class HeEntry implements IXposedHookLoadPackage {
             spaceArmed = false;
         }
 
+        // 四码单字让位：简单鹤首选是汉字单字时，豆包首选占第 1 位，该字固定排第 2。
+        // 不分常用/生僻——位置统一，不必再判断它常不常用。词与符号仍然占第 1 位。
+        boolean demote = false;
+        String mineFirst = mine[0];
+        if (code.length() == 4 && isHanChar(mineFirst)
+                && words.length > 0 && words[0] != null && !words[0].isEmpty()
+                && !words[0].equals(mineFirst)) {
+            demote = true;
+        }
+
         int cap = Math.min(maxTotal, own + words.length);
         String[] buf = new String[cap];
         int[] origIdx = new int[cap];
-        System.arraycopy(mine, 0, buf, 0, own);
-        Arrays.fill(origIdx, 0, own, -1);
-        int total = own;
+        int total = 0;
+        int wordFrom = 0;
+        if (demote) {
+            buf[total] = words[0];
+            origIdx[total] = 0;
+            total++;
+            wordFrom = 1;
+        }
+        System.arraycopy(mine, 0, buf, total, own);
+        // [常用语接口] 常用语候选本来就在原生快照 words 里，origIdx 记录它们在 words 中的原下标
+        // （原版内置词库注入格是 -1 借槽位）。保留原下标后：renderType/aux/types 等数组按原生
+        // 元数据搬家（角标自然保留），点击可直连原生常用语格，无需 forcedClickTarget 文本对齐。
+        for (int _i = 0; _i < own; _i++) {
+            origIdx[total + _i] = (mineIdx != null && _i < mineIdx.length) ? mineIdx[_i] : -1;
+        }
+        int ownStart = total;
+        total += own;
 
-        for (int j = 0; j < words.length; j++) {
+        for (int j = wordFrom; j < words.length; j++) {
             if (total >= cap) break;
             String word = words[j];
             if (word == null || word.isEmpty()) continue;
-            if (containsWord(buf, own, word)) continue;
+            // 只跟“简单鹤自己那几格”去重；豆包自己的重复项（如 表情图「😊mua」与普通「mua」文字相同、
+            // kind 不同）必须保留，否则 kind=2 的表情包入口会被当重复词删掉（3.8-log11 单版复现消失的原因）。
+            if (containsRange(buf, ownStart, ownStart + own, word)) continue;
             buf[total] = word;
             origIdx[total] = j;
             total++;
@@ -755,6 +1204,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 words[i] = i < shown.length ? shown[i] : "";
             }
         }
+        // 【实验】把简单鹤自己注入的前 own 格统一标成 type=1（和原生候选0同型），
+        // 避免某些 id（如 ofyu 第10格）被 native 当特殊候选不直接上屏。
+        try {
+            if (cfgMergeAll && (shown.length != words.length) && args[ARG_TYPES] instanceof int[]) {
+                int[] tt = (int[]) args[ARG_TYPES];
+                for (int ii = 0; ii < own && ii < tt.length; ii++) tt[ii] = 1;
+            }
+        } catch (Throwable ignored) {
+        }
         syncAuxArray(args, ARG_AUX_1, origIdx, shown.length);
         syncAuxArray(args, ARG_AUX_2, origIdx, shown.length);
         syncAuxArray(args, ARG_AUX_3, origIdx, shown.length);
@@ -769,7 +1227,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
-        lastPaint = new Paint(code, shown, own, engineFirst);
+        lastPaint = new Paint(code, shown, own, ownStart, engineFirst, origIdx);
+        barCode = code;
+        barWords = shown.clone();
+        barOrigIdx = origIdx.clone();
+        syncOverlayState();
         if (cfgDebug) {
             HeLog.f("DIAG", "编码=" + code + " 来源kind=" + joinInt(args, ARG_RENDER_TYPE, 14)
                     + " 来源id=" + joinInt(args, ARG_IDS, 14)
@@ -783,10 +1245,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
             HeLog.f("SNAP", "编码=" + code + " 精确=" + exact + " 模式=" + lastMode
                     + " 简单鹤" + own + "格=" + joinList(mine, 8)
                     + " 豆包" + words.length + "格首=" + engineSnap
-                    + " 合并=" + joinList(shown, 12) + " 种子=格" + seed);
+                    + " 合并=" + joinList(shown, 12) + " 种子=格" + seed + " 让位=" + demote);
         }
 
         if (cfgDebug && exact) {
+            if (demote) HeLog.throttled("DEMOTE", "编码=" + code + " 单字[" + mineFirst + "]让位，豆包首选[" + words[0] + "]在前");
             HeLog.throttled("EXACT", "[全塞]编码=" + code + " 简单鹤" + own + "格 + 豆包"
                     + (shown.length - own) + "格 = " + shown.length
                     + " 注入格种子=格" + seed);
@@ -809,7 +1272,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (j >= 0 && j < src.length) {
                 copy[i] = src[j];
             } else {
-                copy[i] = normal;
+                // [常用语接口] 注入格来自常用语候选（渲染类型 8），重排后保持常用语 View（角标）。
+                // （原版内置词库版这里用 normal，会把常语格画成普通候选、丢掉常用语角标）
+                copy[i] = RENDER_TYPE_COMMON_PHRASE;
             }
         }
         args[ARG_RENDER_TYPE] = copy;
@@ -868,6 +1333,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static boolean containsWord(String[] arr, int count, String target) {
         for (int i = 0; i < count; i++) {
+            if (target.equals(arr[i])) return true;
+        }
+        return false;
+    }
+
+    /** 在 buf[from,to) 范围内查找 target，用于只对简单鹤段去重。 */
+    private static boolean containsRange(String[] arr, int from, int to, String target) {
+        for (int i = Math.max(0, from); i < Math.min(to, arr.length); i++) {
             if (target.equals(arr[i])) return true;
         }
         return false;
@@ -957,7 +1430,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
      * 彻底放手：清空当前编码状态 <b>以及画面快照</b>。
      */
     private static void clearExact() {
+        if (cfgDebug) {
+            try {
+                StackTraceElement[] st = new Throwable().getStackTrace();
+                String who = st.length > 1 ? st[1].getClassName() + "#" + st[1].getMethodName()
+                        + ":" + st[1].getLineNumber() : "?";
+                String who2 = st.length > 2 ? st[2].getClassName() + "#" + st[2].getMethodName()
+                        + ":" + st[2].getLineNumber() : "?";
+                HeLog.f("CLEAR", "清 lastPaint code=" + (lastPaint != null ? lastPaint.code : "-")
+                        + " by " + who + " <- " + who2);
+            } catch (Throwable ignored) {
+            }
+        }
         lastPaint = null;
+        syncOverlayState();
         clickOrigin = "";
         clickTarget = "";
         spaceArmed = false;
@@ -1031,6 +1517,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                     + " 画面码=" + (p != null ? p.code : "-")
                                     + " 画面=" + (p != null ? joinList(p.shown, 8) : "-"));
                         }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (!cfgDebug) return;
+                            if ("IsEnglishKeyboard".equals(m.getName())) {
+                                HeLog.f("KEYHOOK", m.getName() + " 返回=" + param.getResult());
+                            }
+                        }
                     });
                     hooked++;
                 } catch (Throwable ignored) {}
@@ -1039,6 +1533,841 @@ public final class HeEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             HeLog.f("ERR", "按键探测 Hook 失败: " + t);
         }
+    }
+
+    /** 切到数字/符号/手写等别的键盘时（switchKeyboard / setInputMode）隐藏覆盖键。 */
+    private static void hookKeyboardSwitch(Class<?> keyboard) {
+        try {
+            for (final String name : new String[]{"switchKeyboard", "setInputMode"}) {
+                XposedBridge.hookAllMethods(keyboard, name, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            hideOverlay();
+                            if (cfgDebug) {
+                                HeLog.f("OVERLAY", name + " args="
+                                        + (param.args != null ? java.util.Arrays.toString(param.args) : ""));
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            // 实际切数字/符号/英文板走 native 的板式变更，会回调这个静态方法
+            XposedBridge.hookAllMethods(keyboard, "onKeyboardBoardTypeChanged", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        hideOverlay();
+                        if (cfgDebug) {
+                            HeLog.f("KBDTYPE", "onKeyboardBoardTypeChanged 当前板式=" + currentBoardType());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            // 删除键上滑清空（清掉输入内容/候选）
+            for (final String name : new String[]{"doUpClearAction", "clearSwipeText"}) {
+                try {
+                    XposedBridge.hookAllMethods(keyboard, name, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                hideOverlay();
+                                if (cfgDebug) {
+                                    HeLog.f("OVERLAY", name + " -> 隐藏覆盖键");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            HeLog.f("INIT", "键盘切换 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "键盘切换 Hook 失败: " + t);
+        }
+    }
+
+    /** 编码被清空（删完最后一个字等）时豆包会调 updateComposition("",""…)：借此收起覆盖键。 */
+    private static void hookUpdateComposition(Class<?> keyboard) {
+        try {
+            int n = 0;
+            for (final Method m : keyboard.getDeclaredMethods()) {
+                if (!"updateComposition".equals(m.getName())) continue;
+                if (m.getParameterTypes().length < 2) continue;
+                if (m.getParameterTypes()[0] != String.class || m.getParameterTypes()[1] != String.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object[] a = param.args;
+                            if (a != null && a.length >= 2 && a[0] instanceof String && a[1] instanceof String) {
+                                String s1 = (String) a[0], s2 = (String) a[1];
+                                if (s1.isEmpty() && s2.isEmpty()) {
+                                    if (lastPaint != null || barWords != null) {
+                                        // 必须先清 barWords：desiredOverlayCount 在 lastPaint==null 时会退回用 barWords，
+                                        // 不清的话清空编码后仍按旧候选数显示覆盖键。
+                                        barWords = null;
+                                        barCode = "";
+                                        barOrigIdx = null;
+                                        origWords = null;
+                                        clearExact();
+                                        logOverlayState("hide updateComposition空编码");
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            if (cfgDebug) HeLog.f("INIT", "编码清空 Hook 已安装 数量=" + n);
+        } catch (Throwable t) {
+            HeLog.f("ERR", "编码清空 Hook 失败: " + t);
+        }
+    }
+
+    /** 展开候选栏（更多候选面板）时立刻隐藏覆盖键；收起后由新快照再决定显示。 */
+    private static void hookMoreCandidatePanel(Class<?> keyboard) {
+        try {
+            XposedBridge.hookAllMethods(keyboard, "notifyMoreCandidateSnapshot", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    hideOverlay();
+                }
+            });
+            HeLog.f("INIT", "更多候选面板 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "更多候选面板 Hook 失败: " + t);
+        }
+    }
+
+    /** 输入框切换/收起键盘等生命周期：立刻隐藏覆盖键（新输入框有候选时再由快照显示）。 */
+    private static void hookImeLifecycle(ClassLoader loader) {
+        try {
+            Class<?> ime = Class.forName("com.bytedance.android.doubaoime.ImeService", false, loader);
+            for (final String name : new String[]{"onStartInput", "onFinishInput",
+                    "onStartInputView", "onFinishInputView"}) {
+                try {
+                    XposedBridge.hookAllMethods(ime, name, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            hideOverlay();
+                            try { CpNative.ensure(appCtx()); } catch (Throwable ignored) { }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            HeLog.f("INIT", "输入法生命周期 Hook 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "输入法生命周期 Hook 失败: " + t);
+        }
+    }
+
+    /** [feat] 记录 KeyboardView 实例与触摸坐标，并准备候选覆盖键。 */
+    private static void hookKeyboardTouch(ClassLoader loader) {
+        try {
+            Class<?> kv = Class.forName("com.bytedance.android.input.keyboard.KeyboardView", false, loader);
+            XposedBridge.hookAllConstructors(kv, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object t = param.thisObject;
+                        if (t instanceof android.view.View) {
+                            kbViewRef = new java.lang.ref.WeakReference<>((android.view.View) t);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(kv, "onTouchEvent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object t = param.thisObject;
+                        if (t instanceof android.view.View) {
+                            kbViewRef = new java.lang.ref.WeakReference<>((android.view.View) t);
+                        }
+                        if (param.args == null || param.args.length < 1) return;
+                        if (!(param.args[0] instanceof android.view.MotionEvent)) return;
+                        android.view.MotionEvent ev = (android.view.MotionEvent) param.args[0];
+                        int a = ev.getActionMasked();
+                        android.view.View v = (android.view.View) param.thisObject;
+                        if (a == android.view.MotionEvent.ACTION_DOWN
+                                || a == android.view.MotionEvent.ACTION_UP) {
+                            lastKbTouchAt = System.currentTimeMillis();
+                            lastKbTouchX = ev.getX();
+                            lastKbTouchY = ev.getY();
+                            lastKbTouchW = v.getWidth();
+                            lastKbTouchH = v.getHeight();
+                        }
+                        if (!cfgDebug) return;
+                        HeLog.f("TOUCH", "a=" + a + " x=" + (int) ev.getX() + " y=" + (int) ev.getY()
+                                + " rawX=" + (int) ev.getRawX() + " rawY=" + (int) ev.getRawY()
+                                + " w=" + v.getWidth() + " h=" + v.getHeight()
+                                + " 码=" + (lastPaint != null ? lastPaint.code : "-"));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(kv, "onVisibilityChanged", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        android.view.View v = (android.view.View) param.thisObject;
+                        if (v != null && (v.getVisibility() != android.view.View.VISIBLE || !v.isShown())) {
+                            hideOverlay();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(kv, "onWindowVisibilityChanged", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args != null && param.args.length > 0
+                                && param.args[0] instanceof Integer
+                                && ((Integer) param.args[0]) != android.view.View.VISIBLE) {
+                            hideOverlay();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(kv, "onDetachedFromWindow", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    hideOverlay();
+                }
+            });
+            XposedBridge.hookAllMethods(kv, "onSizeChanged", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!overlaySuppressed && overlayShownCount >= 2) {
+                        requestOverlayUpdate(overlayShownCount);
+                    }
+                }
+            });
+            HeLog.f("INIT", "触摸/覆盖键 Hook 已安装");        } catch (Throwable t) {
+            HeLog.f("ERR", "触摸探测 Hook 失败: " + t);
+        }
+    }
+
+    // =====================================================================
+    // [feat] 候选覆盖键：输入态有候选时，在逗号键上盖「2」、中英键上盖「3」
+    // =====================================================================
+
+    private static volatile boolean overlaySuppressed;
+    private static volatile String overlayLastState = "";
+
+    private static void logOverlayState(String st) {
+        if (!cfgDebug) return;
+        if (st.equals(overlayLastState)) return;
+        overlayLastState = st;
+        HeLog.f("OVL", st);
+    }
+
+    /** 提交/结束/键盘隐藏时调用：强制隐藏，直到下一次真正的候选快照再把覆盖键显示出来。 */
+    private static void hideOverlay() {
+        overlaySuppressed = true;
+        overlayShownCount = 0;
+        try {
+            if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            uiHandler.removeCallbacks(overlayWatchdog);
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    applyOverlayNow();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int desiredOverlayCount() {
+        if (overlaySuppressed) return 0;
+        if (!isAllowedBoard()) return 0;
+        // 注意：不要用 KeyboardJni.hasPreedit()（= SelectionTracker.composingLength>0）做闸门。
+        // 有的宿主（如小米笔记的多行编辑框）不上报 composing 区间，hasPreedit() 恒为 false，
+        // 导致明明有候选却不显示覆盖键。是否有候选以 snapshot 维护的 lastPaint/barWords 为准。
+        Paint p = lastPaint;
+        if (p != null && p.shown != null) return p.shown.length;
+        String[] w = barWords;
+        return w != null ? w.length : 0;
+    }
+
+    /** 当前键盘板式（KeyboardJni.getCurrentKbdType 返回 InputBoardType.ordinal）。 */
+    private static int currentBoardType() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return -1;
+            Method gi = getKeyboardJniMethod;
+            if (gi == null) {
+                gi = kc.getDeclaredMethod("getKeyboardJni");
+                gi.setAccessible(true);
+                getKeyboardJniMethod = gi;
+            }
+            Object inst = gi.invoke(null);
+            Method m = getCurrentKbdTypeMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("getCurrentKbdType");
+                m.setAccessible(true);
+                getCurrentKbdTypeMethod = m;
+            }
+            Object r = m.invoke(inst);
+            return r instanceof Integer ? (Integer) r : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** 只允许在中文 26 键板（kPinyin26=0，双拼用的就是这块）显示覆盖键；数字/符号/英文等一律不显示。
+     *  -1 表示拿不到板式，保守放行（退回旧逻辑）。 */
+    private static boolean isAllowedBoard() {
+        int bt = currentBoardType();
+        return bt <= 0;
+    }
+
+    /** 当前是否仍有组合/预编辑状态（KeyboardJni.hasPreedit 静态方法）。拿不到时保守返回 true。 */
+    private static boolean hasPreeditSafe() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return true;
+            Method m = hasPreeditMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("hasPreedit");
+                m.setAccessible(true);
+                hasPreeditMethod = m;
+            }
+            Object r = m.invoke(null);
+            return !(r instanceof Boolean) || (Boolean) r;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static void syncOverlayState() {
+        requestOverlayUpdate(desiredOverlayCount());
+    }
+
+    private static final Runnable overlayWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                int expect = desiredOverlayCount();
+                if (expect != overlayShownCount) {
+                    requestOverlayUpdate(expect);
+                    return;
+                }
+                if (overlayShownCount >= 2 && uiHandler != null) {
+                    // 顺便每 300ms 重新贴一次（键盘高度/大小调节后自动跟上）
+                    applyOverlayNow();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private static void requestOverlayUpdate(int count) {
+        overlaySuppressed = false;
+        if (count >= 2 && !isAllowedBoard()) count = 0;
+        overlayShownCount = count;
+        try {
+            if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            uiHandler.removeCallbacks(overlayWatchdog);
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    applyOverlayNow();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static volatile int cachedLayoutStyle = -1;
+    private static volatile long cachedLayoutStyleAt;
+
+    /** 豆包「26键 键盘布局」：0 数字符号键合并 / 1 数字符号键分开 / 2 逗句号键分开。 */
+    private static int kbdLayoutStyle(android.content.Context ctx) {
+        long now = System.currentTimeMillis();
+        if (cachedLayoutStyle >= 0 && now - cachedLayoutStyleAt < 1000) return cachedLayoutStyle;
+        int v = 0;
+        try {
+            if (ctx != null) {
+                // R.string.xxx_number_symbol_key_style（1.5.10 固定 id）
+                String key = ctx.getString(2131821261);
+                Class<?> sc = Class.forName("com.bytedance.android.input.common.SettingsConfigNext", false, ctx.getClassLoader());
+                Method d = sc.getDeclaredMethod("d", String.class);
+                d.setAccessible(true);
+                Object o = d.invoke(null, key);
+                if (o instanceof Integer) v = (Integer) o;
+            }
+        } catch (Throwable t) {
+            if (cfgDebug) HeLog.throttled("STYLEERR", "读取键盘布局样式失败: " + t);
+        }
+        if (v < 0 || v > 2) v = 0;
+        cachedLayoutStyle = v;
+        cachedLayoutStyleAt = now;
+        return v;
+    }
+
+    private static void applyOverlayNow() {
+        try {
+            int count = overlayShownCount;
+            android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
+            if (kb == null) { logOverlayState("kb=null count=" + count); return; }
+            if (overlaySuppressed) count = 0;
+            if (count >= 2 && !isAllowedBoard()) count = 0;
+            if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
+            android.view.ViewParent vp = kb.getParent();
+            if (!(vp instanceof android.view.ViewGroup)) {
+                logOverlayState("parent不是ViewGroup count=" + count + " vp=" + vp);
+                return;
+            }
+            android.view.ViewGroup parent = (android.view.ViewGroup) vp;
+            if (count < 2) {
+                if (overlayBtn2 != null) overlayBtn2.setVisibility(android.view.View.GONE);
+                if (overlayBtn3 != null) overlayBtn3.setVisibility(android.view.View.GONE);
+                if (uiHandler != null) uiHandler.removeCallbacks(overlayWatchdog);
+                logOverlayState("hide count=" + count + " sup=" + overlaySuppressed
+                        + " board=" + currentBoardType() + " preedit=" + hasPreeditSafe()
+                        + " shown=" + kb.isShown() + " winVis=" + kb.getWindowVisibility());
+                return;
+            }
+            boolean swapNow = isSwap23Enabled();
+            if (overlayBtn2 == null || overlaySwapApplied != swapNow) {
+                if (overlayBtn2 != null) {
+                    try { if (overlayBtn2.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) overlayBtn2.getParent()).removeView(overlayBtn2); } catch (Throwable ignored) {}
+                }
+                if (overlayBtn3 != null) {
+                    try { if (overlayBtn3.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) overlayBtn3.getParent()).removeView(overlayBtn3); } catch (Throwable ignored) {}
+                }
+                overlayBtn2 = makeOverlayButton(parent.getContext(), swapNow ? "3" : "2", swapNow ? 2 : 1);
+                overlayBtn3 = makeOverlayButton(parent.getContext(), swapNow ? "2" : "3", swapNow ? 1 : 2);
+                overlaySwapApplied = swapNow;
+            }
+            // 深浅色切换/皮肤重建时 KeyboardView 的 parent 可能整个换新，
+            // 旧 parent 还引用着覆盖键（getParent 非空）→ 必须显式改挂到当前 parent。
+            ensureOverlayAttached(parent, overlayBtn2);
+            ensureOverlayAttached(parent, overlayBtn3);
+            try {
+                overlayBtn2.bringToFront();
+                overlayBtn3.bringToFront();
+            } catch (Throwable ignored) {
+            }
+            int kw = kb.getWidth(), kh = kb.getHeight();
+            if (kw <= 0 || kh <= 0) {
+                logOverlayState("等布局 kw=" + kw + " kh=" + kh + " count=" + count);
+                if (uiHandler != null) {
+                    uiHandler.removeCallbacks(overlayWatchdog);
+                    uiHandler.postDelayed(overlayWatchdog, 200);
+                }
+                return;
+            }
+            // 底排键位置随「键盘高度」设置线性变化（实测 KeyboardView 高度 h=858 与 h=1313）：
+            //   底排顶 = 0.745*h + 56，底 = h - 20（KeyboardView 内坐标）。
+            // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
+            int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
+            int rowBottom = kh - 20 + 3;
+            int fullH = Math.max(48, rowBottom - rowTop);
+            float cy = rowTop + fullH / 2f + 2.5f;
+            // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
+            // 三种「26键 键盘布局」底排键位置/宽度不同（1200 宽实测）：
+            //   0 数字符号键合并：，。键 251..360(110) 双英 822..934(113)
+            //   1 数字符号键分开：符号16..157 123 174..296 ，313..414(102) 双英786..918(133)
+            //   2 逗句号键分开：  符号16..157 123 174..295 ，312..413(102) 。785..886(102) 双英903..1025
+            // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
+            int layoutStyle = kbdLayoutStyle(kb.getContext());
+            int bh = Math.max(44, fullH - 11);
+            int cx2, bw2, cx3, bw3;
+            if (layoutStyle == 2) {
+                cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
+                cx3 = Math.round(kw * 0.6963f); bw3 = Math.max(44, Math.round(kw * 0.0850f));
+            } else if (layoutStyle == 1) {
+                cx2 = Math.round(kw * 0.3029f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
+                cx3 = Math.round(kw * 0.7100f); bw3 = Math.max(44, Math.round(kw * 0.1108f));
+            } else {
+                // 布局0 实测（1200 宽截图复核）：原「，。」键 251..360（宽110，中心305.5）。
+                // 之前 +1 且 0.0933（112px）导致 2 键宽 2px、右偏 1px；现对齐原键。
+                cx2 = Math.round(kw * 0.2546f); bw2 = Math.max(44, Math.round(kw * 0.0917f));
+                cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
+            }
+            layoutOverlayPx(overlayBtn2, kb, cx2, cy, bw2, bh);
+            layoutOverlayPx(overlayBtn3, kb, cx3, cy, bw3, bh);
+            updateOverlayStyle(kb);
+            overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
+            overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
+            logOverlayState("show count=" + count + " attached2=" + (overlayBtn2.getParent() == parent)
+                    + " attached3=" + (overlayBtn3.getParent() == parent)
+                    + " vis2=" + overlayBtn2.getVisibility() + " vis3=" + overlayBtn3.getVisibility()
+                    + " kw=" + kw + " kh=" + kh + " board=" + currentBoardType() + " style=" + layoutStyle);
+            if (uiHandler != null) {
+                uiHandler.removeCallbacks(overlayWatchdog);
+                uiHandler.postDelayed(overlayWatchdog, 300);
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "覆盖按钮更新失败: " + t);
+        }
+    }
+
+    private static void ensureOverlayAttached(android.view.ViewGroup parent, android.view.View btn) {
+        if (btn == null || parent == null) return;
+        android.view.ViewParent cur = btn.getParent();
+        if (cur == parent) return;
+        try {
+            if (cur instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) cur).removeView(btn);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            parent.addView(btn, new android.view.ViewGroup.LayoutParams(1, 1));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void layoutOverlayPx(android.view.View btn, android.view.View kb,
+                                        int cxLocal, float cyLocal, int bw, int bh) {
+        android.view.ViewGroup.LayoutParams lp = btn.getLayoutParams();
+        if (lp != null) {
+            lp.width = bw;
+            lp.height = bh;
+            btn.setLayoutParams(lp);
+        }
+        float cx = kb.getLeft() + cxLocal;
+        float cy = kb.getTop() + cyLocal;
+        btn.setX(cx - bw / 2f);
+        btn.setY(cy - bh / 2f);
+        try {
+            android.graphics.drawable.Drawable bg = btn.getBackground();
+            if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                // 原键圆角半径实测≈18px（键高146）→ 按高度比例跟随
+                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(bh * 0.1233f);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static android.view.View makeOverlayButton(android.content.Context ctx, String text,
+                                                       final int candIndex) {
+        android.widget.TextView tv = new android.widget.TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+        tv.setTextColor(overlayTextColor);
+        tv.setGravity(android.view.Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(14f);
+        bg.setColor(overlayBgColor);
+        tv.setBackground(bg);
+        tv.setClickable(true);
+        tv.setFocusable(false);
+        tv.setOnClickListener(new android.view.View.OnClickListener() {
+            @Override
+            public void onClick(android.view.View v) {
+                chooseCandidateFromOverlay(candIndex);
+            }
+        });
+        tv.setOnTouchListener(new android.view.View.OnTouchListener() {
+            @Override
+            public boolean onTouch(android.view.View v, android.view.MotionEvent ev) {
+                try {
+                    if (ev != null) {
+                        int act = ev.getActionMasked();
+                        if (act == android.view.MotionEvent.ACTION_DOWN) {
+                            setOverlayPressed(v, true);
+                            playKeyFeedback();
+                        } else if (act == android.view.MotionEvent.ACTION_UP
+                                || act == android.view.MotionEvent.ACTION_CANCEL) {
+                            setOverlayPressed(v, false);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return false;
+            }
+        });
+        return tv;
+    }
+
+    /**
+     * 跟豆包原生 skin 配色（assets/skin/default/values/colors.xml 与 dark_colors.xml）：
+     * keybutton_bk 浅色 #FFFFFFFF；深色 rgba(255,255,255,0.28) 叠在 keyboard default_bk #3D3D3D
+     * 上合成不透明 #FF737373（直接画原色会把底下的原键再叠一层变亮，所以用合成后的实色）。
+     * keybutton_pushed_bk 浅色 #FFBDC2C8；深色 rgba(255,255,255,0.08) 叠 #3D3D3D = #FF4D4D4D。
+     * keybutton_text 浅色 #FF000000；深色 rgba(255,255,255,0.95) 叠 #737373 = #FFF8F8F8。
+     */
+    private static void updateOverlayStyle(android.view.View kb) {
+        boolean dark = false;
+        try {
+            int mode = kb.getContext().getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            dark = (mode == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+        } catch (Throwable ignored) {
+        }
+        overlayBgColor = dark ? 0xFF737373 : 0xFFFFFFFF;
+        overlayPressedColor = dark ? 0xFF4D4D4D : 0xFFBDC2C8;
+        overlayTextColor = dark ? 0xFFF8F8F8 : 0xFF000000;
+        // 字体与字母键一致：豆包 skin `key_letter` = qihei、weight 380、size 57；
+        // KeyboardView.getQiheiTypeface() 就是这份 qihi 字体对象（res 字体）。
+        try {
+            if (overlayTypeface == null) {
+                Class<?> kv = Class.forName("com.bytedance.android.input.keyboard.KeyboardView", false,
+                        kb.getClass().getClassLoader());
+                Method m = kv.getDeclaredMethod("getQiheiTypeface");
+                m.setAccessible(true);
+                Object tf = m.invoke(null);
+                if (tf instanceof android.graphics.Typeface) {
+                    android.graphics.Typeface base = (android.graphics.Typeface) tf;
+                    try {
+                        overlayTypeface = android.graphics.Typeface.create(base, 380, false);
+                    } catch (Throwable t2) {
+                        overlayTypeface = base;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 字号按键盘高缩放（0.06996*h 再调大 10% → 0.076956*h）
+        float textPx = kb.getHeight() > 0 ? kb.getHeight() * 0.070f : 0f;
+        for (android.view.View v : new android.view.View[]{overlayBtn2, overlayBtn3}) {
+            if (v == null) continue;
+            try {
+                if (v instanceof android.widget.TextView) {
+                    android.widget.TextView tv = (android.widget.TextView) v;
+                    tv.setTextColor(overlayTextColor);
+                    if (overlayTypeface != null) tv.setTypeface(overlayTypeface);
+                    if (textPx > 0f) {
+                        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textPx);
+                    }
+                }
+                android.graphics.drawable.Drawable bg = v.getBackground();
+                if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                    ((android.graphics.drawable.GradientDrawable) bg)
+                            .setColor(v.isPressed() ? overlayPressedColor : overlayBgColor);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void setOverlayPressed(android.view.View v, boolean pressed) {
+        try {
+            if (v == null) return;
+            android.graphics.drawable.Drawable bg = v.getBackground();
+            if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                ((android.graphics.drawable.GradientDrawable) bg)
+                        .setColor(pressed ? overlayPressedColor : overlayBgColor);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 复用豆包自己的按键反馈：KeyboardJni.PlayKeyClick(KeySound.KEYBOARD=2, KeyVibrate.STANDARD=1)，
+     *  会按豆包的键盘声音/震动设置以及铃声模式来响/震，和普通字母键一致。 */
+    private static void playKeyFeedback() {
+        try {
+            Class<?> kc = keyboardClassRef;
+            if (kc == null) return;
+            Method m = playKeyClickMethod;
+            if (m == null) {
+                m = kc.getDeclaredMethod("PlayKeyClick", int.class, int.class);
+                m.setAccessible(true);
+                playKeyClickMethod = m;
+            }
+            m.invoke(null, 2, 1);
+        } catch (Throwable t) {
+            if (cfgDebug) HeLog.f("ERR", "按键反馈调用失败: " + t);
+        }
+    }
+
+    /** 合并格下标 -> 豆包原生候选下标（注入格返回 -1）。 */
+    private static int nativeIndexFor(int mergedIdx) {
+        Paint p = lastPaint;
+        int[] oi = (p != null && p.origIdx != null) ? p.origIdx : barOrigIdx;
+        if (oi != null && mergedIdx >= 0 && mergedIdx < oi.length) return oi[mergedIdx];
+        return -1;
+    }
+
+    private static void invokeNativeClick(int index, String code, String word) {
+        // 传入的 index 是「合并后显示格」下标。豆包原生 onCandidateBarItemButtonUp 按自己的
+        // 候选下标取词，所以必须换算成原生下标；否则插入简单鹤词后下标错位，
+        // 点第3格(合并索引2)会取到原生第3格(如 xrze 的"选")，提交后剩尾段(ze)还得再选。
+        int nativeIdx = nativeIndexFor(index);
+        boolean injected = (nativeIdx < 0);
+        int replayIdx;
+        if (injected) {
+            // 该格是模块注入的简单鹤词，原生无对应候选：借一个能正常提交的原生槽位走原生点击，
+            // 提交文本用 forcedClickTarget 对齐成显示词，编码随之正常清空（避免直接 executeCommit 不清编码）。
+            replayIdx = -1;
+            // 优先在豆包原生候选里找“词等于目标词”的格：这样原生按索引提交的就是正确词，
+            // 不会像之前借到原生格2(买)那样提交单字剩尾段(买gw)。
+            String[] orig = origWords;
+            if (orig != null) {
+                for (int j = 0; j < orig.length; j++) {
+                    if (word.equals(orig[j])) { replayIdx = j; break; }
+                }
+            }
+            // 没找到同名原生格：退而借一个能正常提交的原生槽位，提交文本用 forcedClickTarget 对齐。
+            if (replayIdx < 0) {
+                String[] shown = null;
+                Paint p = lastPaint;
+                if (p != null && p.shown != null) shown = p.shown;
+                else if (barWords != null) shown = barWords;
+                if (shown != null) {
+                    for (int j = 0; j < Math.min(8, shown.length); j++) {
+                        int nj = nativeIndexFor(j);
+                        if (nj < 0) continue;
+                        String s = shown[j];
+                        if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = nj; break; }
+                    }
+                }
+            }
+            if (replayIdx < 0) replayIdx = 0;
+            forcedClickTarget = word;
+            clickTarget = word;
+            clickOrigin = "";
+            clickAt = System.currentTimeMillis();
+        } else {
+            replayIdx = nativeIdx;
+            // 非注入格：原生会提交正确词，清掉可能残留的对齐值，避免 onExecuteCommit 误替换。
+            clickTarget = "";
+            clickOrigin = "";
+        }
+        boolean invoked = false;
+        try {
+            Method m = candUpMethodRef;
+            Class<?> kc = keyboardClassRef;
+            if (m != null && kc != null) {
+                Method getInst = kc.getDeclaredMethod("getKeyboardJni");
+                getInst.setAccessible(true);
+                Object inst = getInst.invoke(null);
+                // 先调原生 Down 注册按下时刻，否则原生 Up 会因 DOWN 时间过旧/为零判定为长按，不提交。
+                if (downMethodRef != null) {
+                    Object[] da = new Object[9];
+                    da[0] = 0; da[1] = replayIdx; da[2] = replayIdx;
+                    da[3] = word; da[4] = ""; da[5] = code; da[6] = word;
+                    da[7] = Boolean.FALSE; da[8] = Boolean.FALSE;
+                    lastDownAt = System.currentTimeMillis();
+                    try { downMethodRef.invoke(inst, da); } catch (Throwable ignored) {}
+                }
+                Object[] a = buildCandidateUpArgs(code, replayIdx, word);
+                selfInvokingCandidate = true;
+                try {
+                    m.invoke(inst, a);
+                    invoked = true;
+                } finally {
+                    selfInvokingCandidate = false;
+                    if (injected) forcedClickTarget = "";
+                }
+                if (cfgDebug) {
+                    HeLog.f("OVERLAY", "重放候选点击 index=" + index + " 原生=" + nativeIdx
+                            + (injected ? "(注入格借原生" + replayIdx + ")" : "")
+                            + " 码=" + code + " 词=[" + word + "] 成功 args="
+                            + java.util.Arrays.toString(a));
+                }
+            }
+        } catch (Throwable t) {
+            if (injected) forcedClickTarget = "";
+            HeLog.f("ERR", "重放候选点击失败 index=" + index + " 词=" + word + " : " + t);
+        }
+        if (invoked || !injected) return;
+        // 兜底：重放失败时仍用 executeCommit 模板直接提交（至少词能上屏）
+        try {
+            Class<?> kc = keyboardClassRef;
+            Object[] tpl = execCommitTemplate;
+            if (kc != null && tpl != null && tpl.length >= 9) {
+                Object[] a = tpl.clone();
+                a[0] = word;
+                if (a[3] instanceof CharSequence) a[3] = "";
+                if (a[4] instanceof CharSequence) a[4] = word;
+                Method em = null;
+                for (Method mm : kc.getDeclaredMethods()) {
+                    if ("executeCommit".equals(mm.getName()) && mm.getParameterTypes().length == 9) {
+                        em = mm;
+                        break;
+                    }
+                }
+                if (em != null) {
+                    em.setAccessible(true);
+                    selfInvokingCandidate = true;
+                    try {
+                        em.invoke(null, a);
+                    } finally {
+                        selfInvokingCandidate = false;
+                    }
+                    if (cfgDebug) HeLog.f("OVERLAY", "回退直接提交 index=" + index + " 词=[" + word + "] via template executeCommit");
+                }
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "直接提交失败 index=" + index + " : " + t);
+        }
+    }
+
+    private static void chooseCandidateFromOverlay(int index) {
+        String[] list = null;
+        String code = null;
+        Paint paint = lastPaint;
+        if (paint != null && paint.shown != null) {
+            list = paint.shown;
+            code = paint.code;
+        } else if (barWords != null) {
+            list = barWords;
+            code = barCode;
+        }
+        if (list == null || index < 0 || index >= list.length) {
+            hideOverlay();
+            return;
+        }
+        String word = list[index];
+        if (word == null || word.isEmpty()) {
+            hideOverlay();
+            return;
+        }
+        overlayShownCount = 0;
+        hideOverlay();
+        if (cfgDebug) {
+            HeLog.f("OVERLAY", "点击覆盖键 index=" + index + " 原生=" + nativeIndexFor(index)
+                    + " 码=" + code + " 词=[" + word + "] 画面=" + joinList(list, 8));
+        }
+        invokeNativeClick(index, code, word);
+    }
+
+    private static Object[] buildCandidateUpArgs(String code, int index, String word) {
+        Object[] tpl = candUpTemplate;
+        Object[] a;
+        if (tpl != null && tpl.length == 12) {
+            a = tpl.clone();
+        } else {
+            a = new Object[12];
+            a[0] = 0; a[1] = 0; a[2] = 0;
+            a[3] = ""; a[4] = ""; a[5] = ""; a[6] = "";
+            a[7] = 0; a[8] = 0;
+            a[9] = Boolean.FALSE; a[10] = Boolean.FALSE;
+            a[11] = null;
+        }
+        a[0] = 0;
+        a[1] = index;
+        a[2] = index;
+        a[3] = word;
+        a[4] = "";
+        a[5] = code;
+        a[6] = word;
+        // 关键：模板来自真实点击时 a7/a8 可能带“第二页/偏移”信息（如 1,2），
+        // 原样回灌 native 会走翻页路径不直接上屏（只把错词塞进预编辑）。
+        // 覆盖键/劫持点击统一清零，按“第一页普通候选点击”处理。
+        if (a.length > 7) a[7] = 0;
+        if (a.length > 8) a[8] = 0;
+        if (a.length > 9) a[9] = Boolean.FALSE;
+        if (a.length > 10) a[10] = Boolean.FALSE;
+        a[11] = null;
+        return a;
     }
 
     private static void hookCandidateTouch(Class<?> keyboard) {
@@ -1065,6 +2394,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 String.class, String.class, String.class, String.class,
                 boolean.class, boolean.class);
         if (down != null) {
+            downMethodRef = down;
             XposedBridge.hookMethod(down, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -1090,6 +2420,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         int index = args[1] instanceof Integer ? (Integer) args[1] : -1;
         String engineWord = args[3] instanceof String ? (String) args[3] : "";
         String code = args[5] instanceof String ? (String) args[5] : "";
+        candUpTemplate = args.clone();
 
         if (cfgDebug) {
             long now = System.currentTimeMillis();
@@ -1109,7 +2440,58 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " 按住=" + (held < 0 ? "DOWN未捕获" : held + "ms")
                     + " 阈值=" + longPressTimeout + "ms"
                     + " id=" + idText + " type=" + typeText
+                    + " a7=" + (args.length > 7 ? args[7] : "-")
+                    + " a8=" + (args.length > 8 ? args[8] : "-")
+                    + " a9=" + (args.length > 9 ? args[9] : "-")
+                    + " a10=" + (args.length > 10 ? args[10] : "-")
+                    + " a11=" + (args.length > 11 ? args[11] : "-")
                     + (overThreshold ? " ← 已超阈值，豆包会当长按处理" : ""));
+        }
+
+        // 我们自己注入的点击（覆盖键/劫持重放）：跳过 hijack 与 clickTarget 对齐设置，
+        // 否则会用原生索引去查合并列表，把对齐词写成错位的注入词（如 xrze 选第3格"选则"
+        // 被误对齐成"蔙"）。对齐词已由 invokeNativeClick 按显示词设好，这里不覆盖。
+        if (selfInvokingCandidate) return;
+
+        // 所有普通候选点击（kind=0）统一由模块按“显示词”重放 onCandidateBarItemButtonUp：
+        // 1.5.10 原生点击对某些 id / 分页格会走特殊分支，只把词塞进预编辑而不提交
+        // （如 ofyu 的 ⑥⑧⑨⑩ → 欧服鱼/欧非鱼），或点了没反应。
+        if (!selfInvokingCandidate && kindOf(args) == 0 && index >= 0) {
+            String[] hl = null;
+            String hc = null;
+            Paint hp = lastPaint;
+            if (hp != null && hp.shown != null) {
+                hl = hp.shown;
+                hc = hp.code;
+            } else if (barWords != null) {
+                hl = barWords;
+                hc = barCode;
+            }
+            String w = (hl != null && index < hl.length) ? hl[index] : engineWord;
+            String c2 = (hc != null && !hc.isEmpty()) ? hc : code;
+            if (w != null && !w.isEmpty()) {
+                if (cfgDebug) {
+                    String rawW = (origWords != null && index < origWords.length) ? origWords[index] : "<无原生格>";
+                    HeLog.f("HIJACK", "改由模块按显示词提交 编码=" + c2 + " 格" + index
+                            + " 显示=[" + w + "] 原生词=[" + rawW + "] 画面码=" + hc);
+                }
+                param.setResult(null);
+                final int hi = index;
+                final String fw = w;
+                final String fc = c2;
+                try {
+                    if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            hideOverlay();
+                            invokeNativeClick(hi, fc, fw);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
         }
 
         int baseLen = !code.isEmpty() ? code.length() : lastSnapshotCodeLen;
@@ -1119,35 +2501,51 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
 
         Paint paint = lastPaint;
-        if (paint == null || index < 0 || index >= paint.shown.length) {
+        String[] clickWords = null;
+        String clickCode = null;
+        if (paint != null && paint.shown != null) {
+            clickWords = paint.shown;
+            clickCode = paint.code;
+        } else if (barWords != null && barCode != null && !barCode.isEmpty()) {
+            // 快照可能刚被清理掉(lastPaint==null)，但候选栏显示的仍是 barCode/barWords 那批；
+            // 用它们也能还原用户点的是第几格显示词。
+            clickWords = barWords;
+            clickCode = barCode;
+        }
+        if (clickWords == null || index < 0 || index >= clickWords.length) {
             if (cfgDebug) {
                 HeLog.f("CLICKUP", "编码=" + code + " 格" + index + " 无画面或越界"
-                        + " 画面=" + (paint == null ? "无" : paint.code + "/" + paint.shown.length + "格"));
+                        + " 画面=" + (clickWords == null ? "无" : clickCode + "/" + clickWords.length + "格"));
             }
             return;
         }
 
-        if (code.isEmpty() || !code.equals(paint.code)) {
+        if (code.isEmpty() || (clickCode != null && !clickCode.isEmpty() && !code.equals(clickCode))) {
             if (cfgDebug) {
-                HeLog.throttled("CLICKUP", "编码=" + code + " 与画面[" + paint.code + "]不符，不干预");
+                HeLog.throttled("CLICKUP", "编码=" + code + " 与画面[" + clickCode + "]不符，不干预");
             }
             return;
         }
 
-        String shownWord = paint.shown[index];
-        if (shownWord == null || shownWord.isEmpty() || shownWord.equals(engineWord)) {
-            if (cfgDebug) {
-                HeLog.throttled("CLICKUP", "编码=" + code + " 格" + index + " 显示与引擎一致[" + shownWord + "]，不干预");
-            }
-            return;
-        }
-
+        String shownWord = clickWords[index];
+        if (shownWord == null || shownWord.isEmpty()) return;
+        // 即使与引擎词相同也记录：1.5.10 候选点击按 id 取引擎词，
+        // 注入格可能出现 args[3] 是显示文字、native 实际提交同 id 豆包原词（如 ⑩ → 欧飞）；
+        // 由 executeCommit 等上屏出口统一对齐成显示词。
         clickOrigin = engineWord;
-        clickTarget = shownWord;
+        clickTarget = (forcedClickTarget != null && !forcedClickTarget.isEmpty()) ? forcedClickTarget : shownWord;
         clickAt = System.currentTimeMillis();
         if (cfgDebug) {
             HeLog.f("CLICK", "编码=" + code + " 格" + index + " 显示[" + shownWord
-                    + "] 引擎[" + engineWord + "]");
+                    + "] 引擎[" + engineWord + "]" + (shownWord.equals(engineWord) ? " (同文也记录)" : ""));
+        }
+    }
+
+    private static int kindOf(Object[] args) {
+        try {
+            return (args != null && args.length > 0 && args[0] instanceof Integer) ? (Integer) args[0] : -1;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 
@@ -1180,6 +2578,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             });
             HeLog.f("INIT", "commitText Hook 已安装（上屏最后一道闸）");
+            // 删除键清空等会走 deleteSurroundingText，顺手隐藏覆盖键
+            try {
+                Method del = wrapper.getDeclaredMethod("deleteSurroundingText", int.class, int.class);
+                XposedBridge.hookMethod(del, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            hideOverlay();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable t) {
             HeLog.f("ERR", "commitText Hook 失败: " + t);
         }
@@ -1208,10 +2620,24 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         Object a0 = param.args.length > 0 ? param.args[0] : null;
                         lastComposing = a0 instanceof CharSequence ? a0.toString() : "";
                         composingAt = System.currentTimeMillis();
+                        if (lastComposing == null || lastComposing.trim().isEmpty()) {
+                            hideOverlay();
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
             });
+            try {
+                Method finish = target.getDeclaredMethod("finishComposingText");
+                finish.setAccessible(true);
+                XposedBridge.hookMethod(finish, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        hideOverlay();
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
             HeLog.f("INIT", "setComposingText Hook 已安装（快照新鲜度）");
         } catch (Throwable t) {
             HeLog.f("ERR", "setComposingText Hook 失败: " + t);
@@ -1239,7 +2665,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     clickTarget = "";
                     clickOrigin = "";
                     return;
-                } else if (text.equals(clickOrigin)) {
+                } else if (!text.equals(target) && !text.endsWith(target) && text.length() <= 6) {
                     args[0] = target;
                     clickTarget = "";
                     clickOrigin = "";
@@ -1264,6 +2690,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             }
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint p = lastPaint;
                 HeLog.f("COMMIT", "原文=[" + beforeText + "] 上屏=[" + args[0]
@@ -1423,7 +2850,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             });
             // 1.5.8+：空格键改为独立触摸组件，上屏走 native commitForSpace /
             // commitForSpaceDoubleClick，不再经过 DoFunctionKey 的 key=3 分支。
-            // 在它们调用前布防，后面 DoCommit / commitText 两道闸才能接住替换。
+            // 在它们调用前布防，后面 DoCommit / executeCommit 出口才能接住替换。
             // 1.5.7 没有这些方法时 findMethod 返回 null，自动跳过，保持兼容。
             Method space = findMethod(keyboard, "commitForSpace");
             if (space != null) {
@@ -1445,6 +2872,24 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     }
                 });
                 HeLog.f("INIT", "空格 Hook(commitForSpaceDoubleClick) 已安装");
+            }
+            // [feat 探针] 回车 / 输入模式切换
+            try {
+                XposedBridge.hookAllMethods(keyboard, "commitForEnter", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (cfgDebug) HeLog.f("ENTERKEY", "args=" + java.util.Arrays.toString(param.args));
+                    }
+                });
+                XposedBridge.hookAllMethods(keyboard, "setInputMode", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (cfgDebug) HeLog.f("SETMODE", "args=" + java.util.Arrays.toString(param.args));
+                    }
+                });
+                HeLog.f("INIT", "回车/输入模式探针已安装");
+            } catch (Throwable t) {
+                HeLog.f("ERR", "回车探针失败: " + t);
             }
             HeLog.f("INIT", "空格 Hook 已安装");
         } catch (Throwable t) {
@@ -1575,6 +3020,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static void onExecuteCommit(XC_MethodHook.MethodHookParam param) {
         Object[] args = param.args;
         if (args == null || args.length < 1 || !(args[0] instanceof CharSequence)) return;
+        execCommitTemplate = args.clone();
         String origin = args[0].toString();
         // 与 onCommitText/onDoCommit 一致：任何上屏都要清掉点击挂起的分段判定，
         // 否则 executeCommit 上屏后 pendingPartialClick 残留，下一帧短编码会被
@@ -1583,8 +3029,33 @@ public final class HeEntry implements IXposedHookLoadPackage {
         final String _logCode = lastPaint != null ? lastPaint.code : "";
         try {
             resetPartialSelection();
-            if (!cfgSpaceOverride) return;
             long now = System.currentTimeMillis();
+            // ① 点击对齐：1.5.10 的候选点击上屏走 executeCommit（此前只在 commitText/DoCommit 有对齐）。
+            // 点到的显示词若与 native 实际提交词不同（注入格 id 重排后很常见，如 ⑩ vs 欧飞），
+            // 在这里按显示词替换。
+            String target = clickTarget;
+            if (cfgClickFix && target != null && !target.isEmpty() && clickAt > 0) {
+                if (now - clickAt > cfgClickTtlMs) {
+                    clickTarget = "";
+                    clickOrigin = "";
+                } else {
+                    String cur = args[0].toString();
+                    // 长句分段选词最后一次提交时，origin 是整句累积文本（如 13 字），
+                    // 不能把它换成最后点的那个候选；只有短词（正常单词/符号）才对齐。
+                    if (!cur.equals(target) && !cur.endsWith(target) && cur.length() <= 6) {
+                        args[0] = target;
+                        try {
+                            if (args.length > 3 && args[3] instanceof CharSequence) args[3] = target;
+                        } catch (Throwable ignored) {
+                        }
+                        if (cfgDebug) HeLog.f("CLICKFIX", "executeCommit 点击对齐 " + cur + " -> " + target);
+                    }
+                    clickTarget = "";
+                    clickOrigin = "";
+                }
+            }
+            origin = args[0].toString();
+            if (!cfgSpaceOverride) return;
             Paint paint = lastPaint;
             if (paint == null || paint.shown.length == 0) return;
             boolean armed = spaceArmed;
@@ -1619,12 +3090,28 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
             }
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint _p = lastPaint;
                 HeLog.f("EXECCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
                         + "] 画面码=" + _logCode + " 当前码=" + (_p != null ? _p.code : "-")
                         + " 画面=" + (_p != null ? joinList(_p.shown, 8) : "-")
                         + " 引擎首=[" + (_p != null ? _p.engineFirst : "") + "]");
+                // [feat 探针] 逗号选2 / 中英键选3：记录 executeCommit 参数与 Java 调用栈
+                HeLog.f("EXECARGS", "len=" + args.length
+                        + " a1=" + (args.length > 1 ? args[1] : "-")
+                        + " a2=" + (args.length > 2 ? args[2] : "-")
+                        + " a3=" + (args.length > 3 ? args[3] : "-")
+                        + " a4=" + (args.length > 4 ? args[4] : "-")
+                        + " a5=" + (args.length > 5 ? args[5] : "-")
+                        + " a6=" + (args.length > 6 ? args[6] : "-"));
+                StackTraceElement[] _st = Thread.currentThread().getStackTrace();
+                StringBuilder _sb = new StringBuilder();
+                for (int _i = 2; _i < _st.length && _i < 16; _i++) {
+                    _sb.append(" <- ").append(_st[_i].getClassName()).append('#')
+                            .append(_st[_i].getMethodName()).append(':').append(_st[_i].getLineNumber());
+                }
+                HeLog.f("STACK", _sb.toString());
             }
         }
     }
@@ -1661,6 +3148,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         String comp = normalizeCode(lastComposing);
         String snap = normalizeCode(paint.code);
         if (!comp.isEmpty() && !comp.equals(snap)) return false;
+        // 回车键（键盘右下角）提交的是原始字母串，不能按“首选对齐”换成首选词（回车应只上屏字母）。
+        if (now - lastKbTouchAt <= 600L && lastKbTouchW > 0 && lastKbTouchH > 0
+                && lastKbTouchX > lastKbTouchW * 0.85f && lastKbTouchY > lastKbTouchH * 0.72f) {
+            if (cfgDebug) HeLog.f("ENTERFIX", "编码=" + paint.code + " 回车提交字母 [" + origin + "] 不替换");
+            return false;
+        }
         return true;
     }
 
@@ -1680,7 +3173,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (cfgClickFix && target != null && !target.isEmpty()
                 && now - clickAt <= cfgClickTtlMs) {
             String origin = args[0].toString();
-            if (!origin.equals(target) && origin.equals(clickOrigin)) {
+            if (!origin.equals(target) && !origin.endsWith(target) && origin.length() <= 6) {
                 args[0] = target;
                 if (args[3] instanceof CharSequence) args[3] = target;
                 if (cfgDebug) HeLog.f("COMMITFIX", "记账 " + origin + " -> " + target);
@@ -1713,6 +3206,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (cfgDebug) HeLog.f("SPACEPUT", "编码=" + paint.code + " 空格 " + origin + " -> " + first);
 
         } finally {
+            hideOverlay();
             if (cfgDebug) {
                 Paint _p = lastPaint;
                 HeLog.f("DOCOMMIT", "原文=[" + _logBefore + "] 上屏=[" + args[0]
