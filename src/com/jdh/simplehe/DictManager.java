@@ -33,7 +33,9 @@ public final class DictManager {
     public static final String FILE_BASE_NAME = "jdh_dict_base.name";
     public static final String FILE_CUSTOM = "jdh_custom.txt";
     public static final String FILE_STATE = "jdh_dict_state";
-    public static final String FILE_MODE = "jdh_dict_mode"; // "single"=四码单字次选让位；"full"=词表原顺序（完整首选）
+    public static final String FILE_MODE = "jdh_dict_mode"; // "single|v2"=四码单字次选让位；"full|v2"=词表原顺序（完整首选）
+    /** 词库整理规则版本：解析/过滤逻辑变更时递增，触发旧 bin 重建。 */
+    private static final String DICT_VER = "v2";
 
     private DictManager() {
     }
@@ -73,10 +75,127 @@ public final class DictManager {
                     cachedMode = b == null ? null : new String(b, StandardCharsets.UTF_8).trim();
                 }
             }
-            return "single".equals(cachedMode);
+            String m = cachedMode;
+            if (m == null) return false;
+            int bar = m.indexOf('|');
+            if (bar >= 0) m = m.substring(0, bar);
+            return "single".equals(m);
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** 生成的 bin 是否由旧整理规则版本产生（需要重建）。 */
+    public static boolean needDictUpgrade(android.content.Context ctx) {
+        try {
+            if (ctx == null) return false;
+            File f = file(ctx, FILE_MODE);
+            if (!f.exists() || f.length() == 0) return true;
+            byte[] b = readAll(f);
+            if (b == null) return true;
+            String m = new String(b, StandardCharsets.UTF_8).trim();
+            return !m.endsWith("|" + DICT_VER);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 读取生成词库 bin 里某码的完整候选（补全引擎快照被截断的常用语候选）；无则 null。 */
+    public static String[] lookupBin(android.content.Context ctx, String rawCode) {
+        try {
+            if (ctx == null) return null;
+            String code = normCode(rawCode);
+            if (code.isEmpty() || code.length() > 32) return null;
+            File f = file(ctx, FILE_BIN);
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt == 0L || f.length() < 32) return null;
+            if (mt == binCacheMtime && code.equals(binCacheCode)) return binCacheWords;
+            String[] res = lookupBinFile(f, code);
+            binCacheMtime = mt;
+            binCacheCode = code;
+            binCacheWords = res;
+            return res;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static volatile String binCacheCode = "";
+    private static volatile long binCacheMtime = -1;
+    private static volatile String[] binCacheWords;
+
+    private static String[] lookupBinFile(File f, String code) {
+        try {
+            byte[] cb = code.getBytes(StandardCharsets.UTF_8);
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                byte[] magic = new byte[8];
+                raf.readFully(magic);
+                if (magic[0] != 'J' || magic[1] != 'D' || magic[2] != 'H' || magic[3] != 'C'
+                        || magic[4] != 'P' || magic[5] != 'B' || magic[6] != '0' || magic[7] != '1') return null;
+                int count = readU32(raf);
+                if (count <= 0) return null;
+                long flen = raf.length();
+                int lo = 0, hi = count - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) >>> 1;
+                    raf.seek(12L + (long) mid * 4L);
+                    int off = readU32(raf);
+                    if (off < 0 || off + 4L > flen) return null;
+                    raf.seek(off);
+                    int clen = readU16(raf);
+                    int nw = readU16(raf);
+                    if (clen <= 0 || clen > 200 || nw > 1000 || off + 4L + clen > flen) return null;
+                    byte[] eb = new byte[clen];
+                    raf.readFully(eb);
+                    int cmp = cmpBytes(cb, eb);
+                    if (cmp == 0) {
+                        ArrayList<String> ws = new ArrayList<>(nw);
+                        for (int k = 0; k < nw; k++) {
+                            int wl = readU16(raf);
+                            if (wl < 0 || wl > 4096) return null;
+                            byte[] wb = new byte[wl];
+                            raf.readFully(wb);
+                            ws.add(new String(wb, StandardCharsets.UTF_8));
+                        }
+                        return ws.toArray(new String[0]);
+                    }
+                    if (cmp > 0) lo = mid + 1;
+                    else hi = mid - 1;
+                }
+            } finally {
+                try { raf.close(); } catch (Throwable ignored) { }
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        return null;
+    }
+
+    private static int readU16(java.io.RandomAccessFile raf) throws java.io.IOException {
+        int a = raf.read();
+        int b = raf.read();
+        if (a < 0 || b < 0) throw new java.io.IOException("eof");
+        return a | (b << 8);
+    }
+
+    private static int readU32(java.io.RandomAccessFile raf) throws java.io.IOException {
+        int a = raf.read();
+        int b = raf.read();
+        int c = raf.read();
+        int d = raf.read();
+        if (a < 0 || b < 0 || c < 0 || d < 0) throw new java.io.IOException("eof");
+        return a | (b << 8) | (c << 16) | (d << 24);
+    }
+
+    private static int cmpBytes(byte[] a, byte[] b) {
+        int n = Math.min(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            int x = a[i] & 0xFF, y = b[i] & 0xFF;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        if (a.length != b.length) return a.length < b.length ? -1 : 1;
+        return 0;
     }
 
     /** 源文件（base/custom）最新修改时间，用来判断生成的 bin 是否过期。 */
@@ -213,7 +332,8 @@ public final class DictManager {
             baseLabel = "无词库";
             map = new TreeMap<>();
         }
-        writeAll(file(ctx, FILE_MODE), (singleMode ? "single" : "full").getBytes(StandardCharsets.UTF_8));
+        writeAll(file(ctx, FILE_MODE), ((singleMode ? "single" : "full") + "|" + DICT_VER)
+                .getBytes(StandardCharsets.UTF_8));
         cachedModeMtime = -1;
         int baseCodes = map.size();
         int totalWords = 0;

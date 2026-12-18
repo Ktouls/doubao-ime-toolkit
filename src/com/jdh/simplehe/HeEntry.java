@@ -521,12 +521,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
                         col.setOrientation(android.widget.LinearLayout.VERTICAL);
                         android.widget.TextView title = new android.widget.TextView(ctx);
-                        title.setText("覆盖键 2 / 3");
+                        title.setText("快捷候选键 2/3");
                         title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
                         title.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
                         col.addView(title);
                         android.widget.TextView sub = new android.widget.TextView(ctx);
-                        sub.setText("输入时在底排显示「2」「3」快捷选候选（默认关闭）；支持拼音26/双拼/九键/五笔");
+                        sub.setText("输入时在底排显示「2」「3」快捷选词。");
                         sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
                         sub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
                         sub.setPadding(0, Math.round(3f * d), 0, 0);
@@ -544,8 +544,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         optLabel.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
                         optRow.addView(optLabel);
 
-                        final android.widget.TextView pillL23 = makeOverlayPill(ctx, dark, "左 2 右 3", d);
-                        final android.widget.TextView pillL32 = makeOverlayPill(ctx, dark, "左 3 右 2", d);
+                        final android.widget.TextView pillL23 = makeOverlayPill(ctx, dark, "左2右3", d);
+                        final android.widget.TextView pillL32 = makeOverlayPill(ctx, dark, "左3右2", d);
                         android.widget.LinearLayout.LayoutParams plp1 = new android.widget.LinearLayout.LayoutParams(
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1186,6 +1186,34 @@ public final class HeEntry implements IXposedHookLoadPackage {
         Object[] cp = extractCommonPhraseCandidates(words, renderType);
         String[] mine = cp == null ? null : (String[]) cp[0];
         int[] mineIdx = cp == null ? null : (int[]) cp[1];
+        // [补全] 原生候选快照最多带回 10 格，常用语候选多时末尾会被截断
+        // （如 ofyu 的 ①..⑩ 只剩 ①..⑧）。用生成的词库 bin 补全该码完整候选：
+        // 快照里有的格保留原下标，缺失格 origIdx=-1（点击走原版注入格借槽位+对齐）。
+        if (mine != null && mine.length > 0) {
+            try {
+                String[] full = DictManager.lookupBin(appCtx(), code);
+                if (full != null && full.length > mine.length) {
+                    int[] newIdx = new int[full.length];
+                    Arrays.fill(newIdx, -1);
+                    boolean[] used = new boolean[mine.length];
+                    for (int fi = 0; fi < full.length; fi++) {
+                        for (int mi = 0; mi < mine.length; mi++) {
+                            if (!used[mi] && mine[mi] != null && mine[mi].equals(full[fi])) {
+                                newIdx[fi] = (mineIdx != null && mi < mineIdx.length) ? mineIdx[mi] : -1;
+                                used[mi] = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (cfgDebug) {
+                        HeLog.throttled("CPFILL", "码=" + code + " 快照" + mine.length + "→词库" + full.length);
+                    }
+                    mine = full;
+                    mineIdx = newIdx;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         if (mine == null || mine.length == 0) {
             clearExact();
             if (cfgDebug) probeLong(code);
