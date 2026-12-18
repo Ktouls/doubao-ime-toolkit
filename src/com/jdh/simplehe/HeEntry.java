@@ -2305,8 +2305,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 cx2 = Math.round(kw * 0.2546f); bw2 = Math.max(44, Math.round(kw * 0.0917f));
                 cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
             }
-            layoutOverlayPx(overlayBtn2, kb, cx2, cyUse, bw2, bh);
-            layoutOverlayPx(overlayBtn3, kb, cx3, cyUse, bw3, bh);
+            // 原键圆角实测半径 20px（1200 宽、默认高度下 26键/九键均约 20，拟合 r=20 精确吻合边界），
+            // 随键盘高度等比缩放：20 × fullH/154。
+            float cornerRadius = 20f * vScale;
+            layoutOverlayPx(overlayBtn2, kb, cx2, cyUse, bw2, bh, cornerRadius);
+            layoutOverlayPx(overlayBtn3, kb, cx3, cyUse, bw3, bh, cornerRadius);
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
@@ -2340,7 +2343,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static void layoutOverlayPx(android.view.View btn, android.view.View kb,
-                                        float cxLocal, float cyLocal, int bw, int bh) {
+                                        float cxLocal, float cyLocal, int bw, int bh, float radius) {
         android.view.ViewGroup.LayoutParams lp = btn.getLayoutParams();
         if (lp != null) {
             lp.width = bw;
@@ -2354,8 +2357,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
         try {
             android.graphics.drawable.Drawable bg = btn.getBackground();
             if (bg instanceof android.graphics.drawable.GradientDrawable) {
-                // 原键圆角半径实测≈18px（键高146）→ 按高度比例跟随
-                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(bh * 0.1233f);
+                // 圆角对齐原键：默认高度实测半径 20px，随键盘高度按 20×fullH/154 缩放
+                ((android.graphics.drawable.GradientDrawable) bg).setCornerRadius(radius);
             }
         } catch (Throwable ignored) {
         }
