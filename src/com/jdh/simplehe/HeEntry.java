@@ -2229,14 +2229,16 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
             int layoutStyle = kbdLayoutStyle(kb.getContext());
             int boardNow = currentBoardType();
-            int bh = Math.max(44, fullH - (boardNow == 1 ? 1 : 11));
-            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f) : cy;
-            int cx2, bw2, cx3, bw3;
+            int bh = Math.max(44, fullH - (boardNow == 1 ? 3 : 11));
+            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 0.5f) : cy;
+            float cx2, cx3;
+            int bw2, bw3;
             if (boardNow == 1) {
-                // 拼音九键（1200 宽截图实测）：底排为 符号 / 123(233..368) / 空格 / 中英(831..966) / 搜索；
-                // 键高 153（比 26 键高、整体偏下）。2 盖在「123」键、3 盖在「中/英」键上，尺寸对齐原键。
-                cx2 = Math.round(kw * 0.2504f); bw2 = Math.max(44, Math.round(kw * 0.1133f));
-                cx3 = Math.round(kw * 0.7488f); bw3 = Math.max(44, Math.round(kw * 0.1133f));
+                // 拼音九键（1200 宽截图复核）：底排 123 键 x233..368（宽136，中心300.5）、
+                // 中/英键 x831..966（宽136，中心898.5）、键高153、键框 y2270..2422。
+                // 2 盖「123」、3 盖「中/英」，用浮点中心对齐原键；高度 151（含抗锯齿边即153）。
+                cx2 = kw * 0.2504167f; bw2 = Math.max(44, Math.round(kw * 0.113333f));
+                cx3 = kw * 0.748750f; bw3 = Math.max(44, Math.round(kw * 0.113333f));
             } else if (layoutStyle == 2) {
                 cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
                 cx3 = Math.round(kw * 0.6963f); bw3 = Math.max(44, Math.round(kw * 0.0850f));
@@ -2284,7 +2286,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static void layoutOverlayPx(android.view.View btn, android.view.View kb,
-                                        int cxLocal, float cyLocal, int bw, int bh) {
+                                        float cxLocal, float cyLocal, int bw, int bh) {
         android.view.ViewGroup.LayoutParams lp = btn.getLayoutParams();
         if (lp != null) {
             lp.width = bw;
@@ -2337,6 +2339,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         } else if (act == android.view.MotionEvent.ACTION_UP
                                 || act == android.view.MotionEvent.ACTION_CANCEL) {
                             setOverlayPressed(v, false);
+                            // 点击会同步触发快照/刷新，此时 View 仍处于 pressed 状态，
+                            // updateOverlayStyle 可能把背景重新刷成按下色；post 到本次事件结束后再复位。
+                            final android.view.View fv = v;
+                            v.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    setOverlayPressed(fv, false);
+                                }
+                            });
                         }
                     }
                 } catch (Throwable ignored) {
