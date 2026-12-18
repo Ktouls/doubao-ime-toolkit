@@ -305,7 +305,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        startDictLoader();
+        // [常用语接口版] 候选数据改由 native 常用语接口提供（CpNative 虚拟常用语注入，libshell lookup hook）。
+        // 原版内置词库合并注入（startDictLoader -> notifyCandidateBarSnapshot merge）停用：
+        // dict 保持 null，onSnapshot 仍按原版记录快照，其余原版 Hook（点击/空格/回车/覆盖键等）全部保留。
+        // startDictLoader();
 
         try {
             Class<?> keyboard = Class.forName(KEYBOARD_JNI, false, lp.classLoader);
@@ -441,7 +444,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         card.setGravity(android.view.Gravity.CENTER_VERTICAL);
                         card.setTag("jdh_swap_row");
                         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-                        bg.setColor(dark ? 0xFF2B2B2B : 0xFFFFFFFF);
+                        bg.setColor(dark ? 0xFF1F1F1F : 0xFFFFFFFF);
                         bg.setCornerRadius(16f * d);
                         card.setBackground(bg);
                         int padH = Math.round(20f * d), padV = Math.round(14f * d);
@@ -452,32 +455,32 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         android.widget.TextView title = new android.widget.TextView(ctx);
                         title.setText("覆盖键 23 互换");
                         title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
-                        title.setTextColor(dark ? 0xFFEAEAEA : 0xFF1A1A1A);
+                        title.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
                         col.addView(title);
                         android.widget.TextView sub = new android.widget.TextView(ctx);
                         sub.setText("左3右2（中英键选2、逗号键选3），默认关闭为左2右3");
-                        sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
-                        sub.setTextColor(dark ? 0xFFAAAAAA : 0xFF8A8A8A);
+                        sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        sub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
                         sub.setPadding(0, Math.round(3f * d), 0, 0);
                         col.addView(sub);
                         card.addView(col, new android.widget.LinearLayout.LayoutParams(0,
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-                        final android.widget.Switch sw = new android.widget.Switch(ctx);
-                        sw.setChecked(isSwap23Enabled());
-                        try {
-                            sw.setTrackTintList(new android.content.res.ColorStateList(
-                                    new int[][]{{android.R.attr.state_checked}, {}},
-                                    new int[]{0xFF5B7FF4, 0xFFD0D3D8}));
-                            sw.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
-                        } catch (Throwable ignored) {
-                        }
-                        sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                            setSwap23Enabled(ctx, isChecked);
-                            overlaySwapApplied = !isChecked;
-                            try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
-                        });
-                        card.addView(sw);
+                        final android.view.View sw = DictUi.makeToggleSwitch(ctx, isSwap23Enabled(), dark,
+                                new DictUi.OnToggle() {
+                                    @Override
+                                    public void onToggle(boolean isChecked) {
+                                        setSwap23Enabled(ctx, isChecked);
+                                        overlaySwapApplied = !isChecked;
+                                        try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
+                                    }
+                                });
+                        android.widget.LinearLayout.LayoutParams swlp =
+                                new android.widget.LinearLayout.LayoutParams(
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        swlp.leftMargin = Math.round(8f * d);
+                        card.addView(sw, swlp);
 
                         int idx = parent.indexOfChild(anchor);
                         android.view.ViewGroup.LayoutParams alp = anchor.getLayoutParams();
@@ -494,6 +497,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
                             parent.addView(card, idx + 1);
                         }
                         HeLog.f("ABOUT", "已插入 23 互换卡片 parent=" + parent.getClass().getName());
+                        try {
+                            DictUi.attachCard(ctx, parent, card);
+                        } catch (Throwable t) {
+                            HeLog.f("ERR", "附加自定义词库卡片失败: " + t);
+                        }
                     } catch (Throwable t) {
                         HeLog.f("ERR", "关于页插入 23 互换开关失败: " + t);
                     }
@@ -682,7 +690,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 || (c >= 0x20000 && c <= 0x323AF); // 扩展 B–H
     }
 
-    private static InputStream openAsset(String asset) {
+    static InputStream openAsset(String asset) {
         try {
             ClassLoader cl = HeEntry.class.getClassLoader();
             if (cl != null) {
@@ -1040,54 +1048,76 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        FlatDict currentDict = dict;
-        if (currentDict == null) {
-            clearExact();
-            return;
-        }
-
-        if (code.length() > currentDict.maxCodeLen) {
+        // [常用语接口] 候选来源替换：不再查内置词库 dict；简单鹤候选改由 native 常用语接口提供
+        // （CpNative / libjdhcp.so 在 libshell CommonPhraseDict lookup 注入的虚拟常用语），
+        // 它们已经出现在快照 words 中（渲染类型数组 args[ARG_RENDER_TYPE] == 8 的格）。
+        // 把这些格按原顺序取出作为原版的 mine，之后 merge 的置顶/让位/去重/数组同步、
+        // 空格与点击等全部沿用原版单字次选版（single-only）逻辑。
+        int[] renderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
+                ? (int[]) args[ARG_RENDER_TYPE] : null;
+        Object[] cp = extractCommonPhraseCandidates(words, renderType);
+        String[] mine = cp == null ? null : (String[]) cp[0];
+        int[] mineIdx = cp == null ? null : (int[]) cp[1];
+        if (mine == null || mine.length == 0) {
             clearExact();
             if (cfgDebug) probeLong(code);
             return;
+        }
+        if (code.length() < cfgMinExactLen) {
+            clearExact();
+            return;
+        }
+        if (cfgDebug) {
+            HeLog.throttled("CPMINE", "码=" + code + " 常用语" + mine.length + "格=" + joinList(mine, 8)
+                    + " 原下标=" + joinInts(mineIdx, 8));
         }
 
         int[] ids = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         int[] types = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
 
-        String[] mine;
-        boolean exact;
-        if (currentDict == cacheDict && code.equals(cacheCode) && cacheMine != null) {
-            mine = cacheMine;
-            exact = cacheExact;
-        } else {
-            mine = currentDict.get(code);
-            exact = mine != null;
-            if (!exact) {
-                if (!cfgMergePrefix) {
-                    clearExact();
-                    return;
-                }
-                mine = currentDict.getPrefix(code);
-                if (mine == null) {
-                    clearExact();
-                    return;
-                }
-            } else if (code.length() < cfgMinExactLen) {
-                clearExact();
-                return;
-            }
-            cacheDict = currentDict;
-            cacheCode = code;
-            cacheMine = mine;
-            cacheExact = exact;
-        }
+        merge(args, code, words, mine, mineIdx, ids, types, true);
+    }
 
-        merge(args, code, words, mine, ids, types, exact);
+    /** 常用语候选的渲染类型值（CandidateItemCommonPhraseView，native args[ARG_RENDER_TYPE]==8）。 */
+    private static final int RENDER_TYPE_COMMON_PHRASE = 8;
+
+    /**
+     * [常用语接口] 从候选快照中挑出 native 常用语接口注入的虚拟常用语候选（渲染类型 8 的格），
+     * 按它们在 words 中出现的原顺序提取，返回 {String[] 词, int[] 在 words 中的原下标}；
+     * 等价于原版 dict.get(code) 的 mine 列表 + 原下标（用于 origIdx 映射，保留原生元数据）。
+     * 返回 null 表示本编码没有常用语候选。
+     */
+    private static Object[] extractCommonPhraseCandidates(String[] words, int[] renderType) {
+        if (words == null || renderType == null) return null;
+        int n = Math.min(words.length, renderType.length);
+        String[] tmp = new String[n];
+        int[] idx = new int[n];
+        int cnt = 0;
+        for (int i = 0; i < n; i++) {
+            if (renderType[i] != RENDER_TYPE_COMMON_PHRASE) continue;
+            String w = words[i];
+            if (w == null || w.isEmpty()) continue;
+            tmp[cnt] = w;
+            idx[cnt] = i;
+            cnt++;
+        }
+        if (cnt == 0) return null;
+        String[] mine = cnt == tmp.length ? tmp : Arrays.copyOf(tmp, cnt);
+        int[] mineIdx = cnt == idx.length ? idx : Arrays.copyOf(idx, cnt);
+        return new Object[]{mine, mineIdx};
+    }
+
+    private static String joinInts(int[] a, int n) {
+        if (a == null) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        int m = Math.min(a.length, n);
+        for (int i = 0; i < m; i++) { if (i > 0) sb.append('|'); sb.append(a[i]); }
+        if (a.length > m) sb.append("|…+").append(a.length - m);
+        return sb.append(']').toString();
     }
 
     private static void merge(Object[] args, String code, String[] words, String[] mine,
-                              int[] ids, int[] types, boolean exact) {
+                              int[] mineIdx, int[] ids, int[] types, boolean exact) {
         int[] inRenderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
                 ? ((int[]) args[ARG_RENDER_TYPE]).clone() : null;
         int maxTotal = cfgMaxTotal;
@@ -1127,7 +1157,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
             wordFrom = 1;
         }
         System.arraycopy(mine, 0, buf, total, own);
-        Arrays.fill(origIdx, total, total + own, -1);
+        // [常用语接口] 常用语候选本来就在原生快照 words 里，origIdx 记录它们在 words 中的原下标
+        // （原版内置词库注入格是 -1 借槽位）。保留原下标后：renderType/aux/types 等数组按原生
+        // 元数据搬家（角标自然保留），点击可直连原生常用语格，无需 forcedClickTarget 文本对齐。
+        for (int _i = 0; _i < own; _i++) {
+            origIdx[total + _i] = (mineIdx != null && _i < mineIdx.length) ? mineIdx[_i] : -1;
+        }
         int ownStart = total;
         total += own;
 
@@ -1237,7 +1272,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (j >= 0 && j < src.length) {
                 copy[i] = src[j];
             } else {
-                copy[i] = normal;
+                // [常用语接口] 注入格来自常用语候选（渲染类型 8），重排后保持常用语 View（角标）。
+                // （原版内置词库版这里用 normal，会把常语格画成普通候选、丢掉常用语角标）
+                copy[i] = RENDER_TYPE_COMMON_PHRASE;
             }
         }
         args[ARG_RENDER_TYPE] = copy;
@@ -1619,6 +1656,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             hideOverlay();
+                            try { CpNative.ensure(appCtx()); } catch (Throwable ignored) { }
                         }
                     });
                 } catch (Throwable ignored) {
@@ -1955,7 +1993,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 cx2 = Math.round(kw * 0.3029f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
                 cx3 = Math.round(kw * 0.7100f); bw3 = Math.max(44, Math.round(kw * 0.1108f));
             } else {
-                cx2 = Math.round(kw * 0.2546f) + 1; bw2 = Math.max(44, Math.round(kw * 0.0933f));
+                // 布局0 实测（1200 宽截图复核）：原「，。」键 251..360（宽110，中心305.5）。
+                // 之前 +1 且 0.0933（112px）导致 2 键宽 2px、右偏 1px；现对齐原键。
+                cx2 = Math.round(kw * 0.2546f); bw2 = Math.max(44, Math.round(kw * 0.0917f));
                 cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
             }
             layoutOverlayPx(overlayBtn2, kb, cx2, cy, bw2, bh);
