@@ -27,7 +27,7 @@ public final class CpNative {
                 long mt = df.exists() ? df.lastModified() : 0L;
                 if (DictManager.hasUserDict(app)
                         && (mt == 0L || DictManager.newestSourceMtime(app) > mt
-                        || !new File(app.getFilesDir(), DictManager.FILE_MODE).exists())) {
+                        || DictManager.needDictUpgrade(app))) {
                     // 词库源更新（重新导入 / 模块升级后的整理规则）→ 后台重建并 reload，不阻塞弹键盘
                     if (!rebuilding) {
                         rebuilding = true;
@@ -97,7 +97,7 @@ public final class CpNative {
                     if (DictManager.hasUserDict(ctx)) {
                         boolean need = !df.exists() || df.length() < 32
                                 || DictManager.newestSourceMtime(ctx) > df.lastModified()
-                                || !new File(ctx.getFilesDir(), DictManager.FILE_MODE).exists();
+                                || DictManager.needDictUpgrade(ctx);
                         if (need) {
                             try {
                                 String msg = DictManager.rebuild(ctx);
