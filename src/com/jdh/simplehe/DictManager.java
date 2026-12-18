@@ -198,9 +198,10 @@ public final class DictManager {
             if (baseLabel.isEmpty()) baseLabel = "导入词表";
             byte[] baseBytes = readAll(bf);
             String baseText = decodeText(baseBytes);
-            // 手心挂接（ini 格式 + ① 占位符）→ 单字次选整理；
-            // 其它词表（小鹤音形 词TAB码 / 码TAB候选 / 普通 ini）→ 原样保留词表顺序（完整首选）。
-            singleMode = isIniText(baseText) && baseText.indexOf('①') >= 0;
+            // 短语挂接格式（百度「码=位次,词」、手心「码=位次,词」、搜狗「码,位次=词」）
+            // → 单字次选整理（四码有单字只留单字与符号、去 ① 占位符）；
+            // 其它词表（Rime yaml / 小鹤音形 词TAB码 / 码TAB候选）→ 原样保留（完整首选）。
+            singleMode = isPhraseText(baseText);
             ArrayList<Row> rows = new ArrayList<>();
             parseTextBytes(baseBytes, rows);
             if (rows.isEmpty()) throw new IOException("导入词表里没解析到词条");
@@ -271,27 +272,52 @@ public final class DictManager {
         }
         if (rank < 1) rank = 1;
         String word = rest.substring(cm + 1).trim();
-        if (word.isEmpty()) return null;
+        if (word.isEmpty() || isPlaceholderWord(word)) return null;
+        return new Row(code, rank, seq, word);
+    }
+
+    /** 搜狗自定义短语格式：`缩写,位置=短语`（如 aiz,1=艾；position 可为 0）。 */
+    private static Row parseSogouLine(String line, int seq) {
+        int eq = line.indexOf('=');
+        if (eq <= 0) return null;
+        String left = line.substring(0, eq).trim();
+        int cm = left.lastIndexOf(',');
+        if (cm <= 0) return null;
+        String code = left.substring(0, cm).trim().toLowerCase(Locale.ROOT);
+        if (code.isEmpty() || code.length() > 24) return null;
+        int rank;
+        try {
+            rank = Integer.parseInt(left.substring(cm + 1).trim());
+        } catch (Throwable t) {
+            return null;
+        }
+        if (rank < 1) rank = 1;
+        String word = line.substring(eq + 1).trim();
+        if (word.isEmpty() || isPlaceholderWord(word)) return null;
         return new Row(code, rank, seq, word);
     }
 
     private static void parseTabLine(String line, int seq, ArrayList<Row> out) {
-        int tab = line.indexOf('\t');
-        if (tab <= 0) return;
-        String code = line.substring(0, tab).trim().toLowerCase(Locale.ROOT);
-        if (code.isEmpty() || code.length() > 16) return;
-        String rest = line.substring(tab + 1).trim();
+        String[] parts = line.split("\t");
+        if (parts.length < 2) return;
+        String code = parts[0].trim().toLowerCase(Locale.ROOT);
+        if (code.isEmpty() || code.length() > 32) return;
+        String rest = parts[1].trim();
         String[] ws = rest.split(" ");
         int rank = 1;
         for (String w : ws) {
             w = w.trim();
-            if (w.isEmpty()) continue;
+            if (w.isEmpty() || isPlaceholderWord(w)) continue;
             out.add(new Row(code, rank++, seq, w));
         }
     }
 
-    /** 是否是 ini 文本（首条有效行是 code=rank,word 而不是 TAB 行）。 */
-    private static boolean isIniText(String txt) {
+    /**
+     * 是否是「短语挂接」文本（百度/手心/搜狗自定义短语格式）：
+     * 首条有效行不含 TAB，且同时出现 '=' 和 ','。
+     * 例：手心/百度 `vgrf=1,中国人能飞`（百度位次可从 0 起）、搜狗 `vgrf,1=中国人能飞`。
+     */
+    private static boolean isPhraseText(String txt) {
         if (txt == null) return false;
         String[] lines = txt.split("\n", -1);
         for (String line : lines) {
@@ -303,16 +329,35 @@ public final class DictManager {
         return false;
     }
 
-    /** 像双拼编码：小写字母/单引号，长度 1..10（用于区分 码TAB词 与 词TAB码）。 */
+    /** 像编码：小写字母/单引号/空格（兼容 Rime 全拼码），长度 1..24，至少一个字母。 */
     private static boolean looksLikeCode(String s) {
         if (s == null) return false;
         s = s.trim();
-        if (s.isEmpty() || s.length() > 10) return false;
+        if (s.isEmpty() || s.length() > 24) return false;
+        boolean anyLetter = false;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (!((c >= 'a' && c <= 'z') || c == '\'')) return false;
+            if ((c >= 'a' && c <= 'z')) { anyLetter = true; continue; }
+            if (c == '\'' || c == ' ') continue;
+            return false;
         }
-        return true;
+        return anyLetter;
+    }
+
+    private static boolean containsHan(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            if (isHanCp(cp)) return true;
+            i += Character.charCount(cp);
+        }
+        return false;
+    }
+
+    private static boolean isPlaceholderWord(String w) {
+        if (w == null) return false;
+        if (w.startsWith("$")) return true;
+        return w.startsWith("{{") && w.endsWith("}}");
     }
 
     /**
@@ -334,23 +379,32 @@ public final class DictManager {
             if (t.isEmpty() || t.startsWith("#") || t.startsWith("//")) continue;
             int tab = t.indexOf('\t');
             if (tab >= 0) {
-                String left = t.substring(0, tab).trim();
-                String right = t.substring(tab + 1).trim();
+                String[] parts = t.split("\t");
+                String left = parts[0].trim();
+                String right = parts.length > 1 ? parts[1].trim() : "";
                 if (!decided) {
                     decided = true;
-                    wordFirst = looksLikeCode(right) && !looksLikeCode(left);
+                    // 小鹤音形 / Rime yaml（词<TAB>码[<TAB>权重]）：左边是词、右边是编码
+                    // 通用词表（码<TAB>候选1 候选2）：左边是编码
+                    if (containsHan(left) && !containsHan(right)) {
+                        wordFirst = true;
+                    } else if (looksLikeCode(left)) {
+                        wordFirst = false;
+                    } else {
+                        wordFirst = looksLikeCode(right);
+                    }
                 }
                 if (wordFirst) {
-                    // 小鹤音形官方格式：词<TAB>码
                     String code = right.toLowerCase(Locale.ROOT);
-                    if (code.isEmpty() || code.length() > 16) continue;
-                    if (left.isEmpty()) continue;
+                    if (code.isEmpty() || code.length() > 32) continue;
+                    if (left.isEmpty() || isPlaceholderWord(left)) continue;
                     out.add(new Row(code, 1, i, left));
                 } else {
                     parseTabLine(t, i, out);
                 }
             } else {
                 Row r = parseIniLine(t, i);
+                if (r == null) r = parseSogouLine(t, i);
                 if (r != null) out.add(r);
             }
         }

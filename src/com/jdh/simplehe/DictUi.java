@@ -87,7 +87,7 @@ public final class DictUi {
             statusRef = new WeakReference<>(sub);
 
             TextView hint = new TextView(ctx);
-            hint.setText("支持 手心挂接 ini / 小鹤音形 txt（词<TAB>码）/ 码<TAB>候选；手心挂接按单字次选整理，其它原样保留。默认无词库。");
+            hint.setText("导入支持：百度/手心/搜狗 短语挂接（按单字次选整理）、Rime yaml、小鹤音形 txt、码<TAB>候选（按原顺序）；默认无词库。");
             hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             hint.setTextColor(dark ? 0xFF7C7C82 : 0xFF9A9A9F);
             hint.setPadding(0, Math.round(2f * d), 0, 0);

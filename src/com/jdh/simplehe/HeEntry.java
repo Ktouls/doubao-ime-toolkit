@@ -364,6 +364,43 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static volatile boolean swap23Cached = false;
     private static volatile long swap23Mtime = -1;
+    private static volatile boolean overlayOnCached = false;
+    private static volatile long overlayOnMtime = -1;
+
+    /** 覆盖键 2/3 总开关（默认关闭），存应用 files 目录 jdh_overlay_on（跨 :Setting/主进程）。 */
+    private static boolean isOverlayEnabled() {
+        try {
+            android.content.Context c = appCtx();
+            if (c == null) return overlayOnCached;
+            java.io.File f = new java.io.File(c.getFilesDir(), "jdh_overlay_on");
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != overlayOnMtime) {
+                overlayOnMtime = mt;
+                if (mt == 0L) { overlayOnCached = false; return false; }
+                byte[] b = new byte[4];
+                int n;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) { n = in.read(b); }
+                overlayOnCached = n > 0 && b[0] == '1';
+            }
+            return overlayOnCached;
+        } catch (Throwable ignored) {
+            return overlayOnCached;
+        }
+    }
+
+    private static void setOverlayEnabled(android.content.Context ctx, boolean v) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "jdh_overlay_on");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(v ? '1' : '0');
+            }
+            overlayOnCached = v;
+            overlayOnMtime = f.lastModified();
+        } catch (Throwable ignored) {
+        }
+    }
 
     /** 覆盖键 23 互换（默认 false：左2右3；true：左3右2），存应用 files 目录 jdh_swap23（跨 :Setting/主进程）。 */
     private static boolean isSwap23Enabled() {
@@ -398,6 +435,35 @@ public final class HeEntry implements IXposedHookLoadPackage {
             swap23Mtime = f.lastModified();
         } catch (Throwable ignored) {
         }
+    }
+
+    private static android.widget.TextView makeOverlayPill(android.content.Context ctx, boolean dark,
+                                                           String text, float d) {
+        android.widget.TextView tv = new android.widget.TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setGravity(android.view.Gravity.CENTER);
+        int ph = Math.round(12f * d), pv = Math.round(5f * d);
+        tv.setPadding(ph, pv, ph, pv);
+        tv.setClickable(true);
+        return tv;
+    }
+
+    private static void applyOverlayPillState(android.widget.TextView tv, boolean selected, boolean dark) {
+        if (tv == null) return;
+        float d = tv.getResources().getDisplayMetrics().density;
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(8f * d);
+        if (selected) {
+            bg.setColor(dark ? 0xFF6F89F8 : 0xFF4D6DF6);
+            tv.setTextColor(0xFFFFFFFF);
+            tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        } else {
+            bg.setColor(dark ? 0xFF2C2C2E : 0xFFF0F0F2);
+            tv.setTextColor(dark ? 0xFFAEAEB2 : 0xFF666666);
+            tv.setTypeface(android.graphics.Typeface.DEFAULT);
+        }
+        tv.setBackground(bg);
     }
 
     private static android.view.View findVersionItem(android.view.View v) {
@@ -440,8 +506,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
 
                         android.widget.LinearLayout card = new android.widget.LinearLayout(ctx);
-                        card.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-                        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        card.setOrientation(android.widget.LinearLayout.VERTICAL);
                         card.setTag("jdh_swap_row");
                         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
                         bg.setColor(dark ? 0xFF1F1F1F : 0xFFFFFFFF);
@@ -450,28 +515,85 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         int padH = Math.round(20f * d), padV = Math.round(14f * d);
                         card.setPadding(padH, padV, padH, padV);
 
+                        android.widget.LinearLayout row1 = new android.widget.LinearLayout(ctx);
+                        row1.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        row1.setGravity(android.view.Gravity.CENTER_VERTICAL);
                         android.widget.LinearLayout col = new android.widget.LinearLayout(ctx);
                         col.setOrientation(android.widget.LinearLayout.VERTICAL);
                         android.widget.TextView title = new android.widget.TextView(ctx);
-                        title.setText("覆盖键 23 互换");
+                        title.setText("覆盖键 2 / 3");
                         title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
                         title.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
                         col.addView(title);
                         android.widget.TextView sub = new android.widget.TextView(ctx);
-                        sub.setText("左3右2（中英键选2、逗号键选3），默认关闭为左2右3");
+                        sub.setText("输入时在底排显示「2」「3」快捷选候选（默认关闭）；支持拼音26/双拼/九键/五笔");
                         sub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
                         sub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
                         sub.setPadding(0, Math.round(3f * d), 0, 0);
                         col.addView(sub);
-                        card.addView(col, new android.widget.LinearLayout.LayoutParams(0,
+                        row1.addView(col, new android.widget.LinearLayout.LayoutParams(0,
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-                        final android.view.View sw = DictUi.makeToggleSwitch(ctx, isSwap23Enabled(), dark,
+                        final android.widget.LinearLayout optRow = new android.widget.LinearLayout(ctx);
+                        optRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        optRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        optRow.setPadding(0, Math.round(10f * d), 0, 0);
+                        android.widget.TextView optLabel = new android.widget.TextView(ctx);
+                        optLabel.setText("左右布局");
+                        optLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        optLabel.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
+                        optRow.addView(optLabel);
+
+                        final android.widget.TextView pillL23 = makeOverlayPill(ctx, dark, "左 2 右 3", d);
+                        final android.widget.TextView pillL32 = makeOverlayPill(ctx, dark, "左 3 右 2", d);
+                        android.widget.LinearLayout.LayoutParams plp1 = new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        plp1.leftMargin = Math.round(12f * d);
+                        optRow.addView(pillL23, plp1);
+                        android.widget.LinearLayout.LayoutParams plp2 = new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        plp2.leftMargin = Math.round(8f * d);
+                        optRow.addView(pillL32, plp2);
+
+                        final Runnable refreshPills = new Runnable() {
+                            @Override
+                            public void run() {
+                                boolean sw = isSwap23Enabled();
+                                applyOverlayPillState(pillL23, !sw, dark);
+                                applyOverlayPillState(pillL32, sw, dark);
+                            }
+                        };
+                        pillL23.setOnClickListener(new android.view.View.OnClickListener() {
+                            @Override
+                            public void onClick(android.view.View v) {
+                                setSwap23Enabled(ctx, false);
+                                overlaySwapApplied = true;
+                                refreshPills.run();
+                                try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
+                            }
+                        });
+                        pillL32.setOnClickListener(new android.view.View.OnClickListener() {
+                            @Override
+                            public void onClick(android.view.View v) {
+                                setSwap23Enabled(ctx, true);
+                                overlaySwapApplied = false;
+                                refreshPills.run();
+                                try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
+                            }
+                        });
+                        refreshPills.run();
+                        optRow.setVisibility(isOverlayEnabled()
+                                ? android.view.View.VISIBLE : android.view.View.GONE);
+
+                        final android.view.View masterSw = DictUi.makeToggleSwitch(ctx, isOverlayEnabled(), dark,
                                 new DictUi.OnToggle() {
                                     @Override
                                     public void onToggle(boolean isChecked) {
-                                        setSwap23Enabled(ctx, isChecked);
-                                        overlaySwapApplied = !isChecked;
+                                        setOverlayEnabled(ctx, isChecked);
+                                        optRow.setVisibility(isChecked
+                                                ? android.view.View.VISIBLE : android.view.View.GONE);
                                         try { requestOverlayUpdate(desiredOverlayCount()); } catch (Throwable ignored) {}
                                     }
                                 });
@@ -480,7 +602,13 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                         android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
                                         android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
                         swlp.leftMargin = Math.round(8f * d);
-                        card.addView(sw, swlp);
+                        row1.addView(masterSw, swlp);
+                        card.addView(row1, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+                        card.addView(optRow, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
 
                         int idx = parent.indexOfChild(anchor);
                         android.view.ViewGroup.LayoutParams alp = anchor.getLayoutParams();
@@ -1002,32 +1130,32 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
         lastMode = (Integer) modeObj;
-        if (lastMode != MODE_DOUBLE_SPELL) {
-            resetPartialSelection();
-            clearExact();
-            return;
-        }
 
         String code = args[ARG_CODE] instanceof CharSequence ? args[ARG_CODE].toString() : "";
-        if (code.isEmpty() || !isTypingCode(code)) {
-            resetPartialSelection();
-            clearExact();
-            return;
-        }
-
         String[] words = args[ARG_WORDS] instanceof String[] ? (String[]) args[ARG_WORDS] : null;
-        if (words == null || words.length == 0) {
+        if (code.isEmpty() || words == null || words.length == 0) {
             resetPartialSelection();
             clearExact();
             return;
         }
-        // 无论本模块是否注入（长编码/分段/词库外都会放手），都记住候选栏真实内容，
-        // 供覆盖键「2/3」在纯豆包候选状态下也能选第 2/第 3 个。
+        // 无论是否双拼模式、是否注入（全拼/九键/五笔/长编码/纯豆包候选），
+        // 都先记住候选栏真实内容，供覆盖键「2/3」选第 2/第 3 个。
         barCode = code;
         barWords = words.clone();
         barOrigIdx = new int[words.length];
         for (int _i = 0; _i < words.length; _i++) barOrigIdx[_i] = _i;
         origWords = words.clone();
+
+        if (lastMode != MODE_DOUBLE_SPELL) {
+            resetPartialSelection();
+            clearExact();
+            return;
+        }
+        if (!isTypingCode(code)) {
+            resetPartialSelection();
+            clearExact();
+            return;
+        }
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
@@ -1792,6 +1920,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     private static int desiredOverlayCount() {
+        if (!isOverlayEnabled()) return 0;
         if (overlaySuppressed) return 0;
         if (!isAllowedBoard()) return 0;
         // 注意：不要用 KeyboardJni.hasPreedit()（= SelectionTracker.composingLength>0）做闸门。
@@ -1828,11 +1957,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** 只允许在中文 26 键板（kPinyin26=0，双拼用的就是这块）显示覆盖键；数字/符号/英文等一律不显示。
-     *  -1 表示拿不到板式，保守放行（退回旧逻辑）。 */
+        /**
+     * 覆盖键 2/3 支持的键盘板式：拼音26键/双拼（kPinyin26=0）、拼音九键（kPinyin9=1）、五笔（kWubi=7）。
+     * 英文/符号/数字/手写/笔画等其它板式不显示。
+     * -1 表示拿不到板式，保守放行。
+     */
     private static boolean isAllowedBoard() {
         int bt = currentBoardType();
-        return bt <= 0;
+        if (bt < 0) return true;
+        return bt == 0 || bt == 1 || bt == 7;
     }
 
     /** 当前是否仍有组合/预编辑状态（KeyboardJni.hasPreedit 静态方法）。拿不到时保守返回 true。 */
@@ -1877,7 +2010,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
-        if (count >= 2 && !isAllowedBoard()) count = 0;
+        if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled())) count = 0;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1925,7 +2058,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
             if (kb == null) { logOverlayState("kb=null count=" + count); return; }
             if (overlaySuppressed) count = 0;
-            if (count >= 2 && !isAllowedBoard()) count = 0;
+            if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled())) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
             if (!(vp instanceof android.view.ViewGroup)) {
@@ -1986,9 +2119,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   2 逗句号键分开：  符号16..157 123 174..295 ，312..413(102) 。785..886(102) 双英903..1025
             // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
             int layoutStyle = kbdLayoutStyle(kb.getContext());
+            int boardNow = currentBoardType();
             int bh = Math.max(44, fullH - 11);
             int cx2, bw2, cx3, bw3;
-            if (layoutStyle == 2) {
+            if (boardNow == 1) {
+                // 拼音九键：底排为 符号 / 123 / 空格 / 中英；2/3 放在空格左右两侧
+                cx2 = Math.round(kw * 0.3400f); bw2 = Math.max(44, Math.round(kw * 0.1000f));
+                cx3 = Math.round(kw * 0.6000f); bw3 = Math.max(44, Math.round(kw * 0.1000f));
+            } else if (layoutStyle == 2) {
                 cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
                 cx3 = Math.round(kw * 0.6963f); bw3 = Math.max(44, Math.round(kw * 0.0850f));
             } else if (layoutStyle == 1) {
