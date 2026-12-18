@@ -2231,9 +2231,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             int boardNow = currentBoardType();
             // 用户四次实测：26键等顶部还差 0.5px、九键还差 1.5px，按下沿保持继续上移：
             //   26键：高 fullH-5=149、中心 +1.0 → top=710.5（上移0.5）
-            //   九键：高 fullH+4=158、中心 -3.75 → top=701.25（上移约1.5，下沿 859.25）
+            //   九键再补 0.5px：高 fullH+4=158、中心 -4.25 → top=700.75
             int bh = Math.max(44, fullH - (boardNow == 1 ? -4 : 5));
-            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 3.75f) : (rowTop + fullH / 2f + 1.0f);
+            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 4.25f) : (rowTop + fullH / 2f + 1.0f);
             float cx2, cx3;
             int bw2, bw3;
             if (boardNow == 1) {
