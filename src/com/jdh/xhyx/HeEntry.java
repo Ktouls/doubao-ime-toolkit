@@ -219,6 +219,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
     /** 按下时刻（onCandidateBarItemButtonDown 捕获），0 表示没捕获到 DOWN。 */
     private static volatile long lastDownAt;
     private static volatile Method downMethodRef;
+    /** 最近一次键盘区触摸（用于识别回车键：右下角）。 */
+    private static volatile long lastKbTouchAt;
+    private static volatile float lastKbTouchX, lastKbTouchY;
+    private static volatile int lastKbTouchW, lastKbTouchH;
     /** 系统长按阈值，来自 ViewConfiguration，受过无障碍"按住延迟"等设置影响。 */
     private static volatile int longPressTimeout = -1;
     /** 本帧候选的 ID / 类型数组（与豆包实际收到的那份一致），用于日志。 */
@@ -1650,14 +1654,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         if (t instanceof android.view.View) {
                             kbViewRef = new java.lang.ref.WeakReference<>((android.view.View) t);
                         }
-                        if (!cfgDebug) return;
                         if (param.args == null || param.args.length < 1) return;
                         if (!(param.args[0] instanceof android.view.MotionEvent)) return;
                         android.view.MotionEvent ev = (android.view.MotionEvent) param.args[0];
                         int a = ev.getActionMasked();
-                        if (a != android.view.MotionEvent.ACTION_DOWN
-                                && a != android.view.MotionEvent.ACTION_UP) return;
                         android.view.View v = (android.view.View) param.thisObject;
+                        if (a == android.view.MotionEvent.ACTION_DOWN
+                                || a == android.view.MotionEvent.ACTION_UP) {
+                            lastKbTouchAt = System.currentTimeMillis();
+                            lastKbTouchX = ev.getX();
+                            lastKbTouchY = ev.getY();
+                            lastKbTouchW = v.getWidth();
+                            lastKbTouchH = v.getHeight();
+                        }
+                        if (!cfgDebug) return;
                         HeLog.f("TOUCH", "a=" + a + " x=" + (int) ev.getX() + " y=" + (int) ev.getY()
                                 + " rawX=" + (int) ev.getRawX() + " rawY=" + (int) ev.getRawY()
                                 + " w=" + v.getWidth() + " h=" + v.getHeight()
@@ -3098,6 +3108,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         String comp = normalizeCode(lastComposing);
         String snap = normalizeCode(paint.code);
         if (!comp.isEmpty() && !comp.equals(snap)) return false;
+        // 回车键（键盘右下角）提交的是原始字母串，不能按“首选对齐”换成首选词（回车应只上屏字母）。
+        if (now - lastKbTouchAt <= 600L && lastKbTouchW > 0 && lastKbTouchH > 0
+                && lastKbTouchX > lastKbTouchW * 0.85f && lastKbTouchY > lastKbTouchH * 0.72f) {
+            if (cfgDebug) HeLog.f("ENTERFIX", "编码=" + paint.code + " 回车提交字母 [" + origin + "] 不替换");
+            return false;
+        }
         return true;
     }
 
