@@ -35,7 +35,7 @@ public final class DictManager {
     public static final String FILE_STATE = "jdh_dict_state";
     public static final String FILE_MODE = "jdh_dict_mode"; // "single|v2"=四码单字次选让位；"full|v2"=词表原顺序（完整首选）
     /** 词库整理规则版本：解析/过滤逻辑变更时递增，触发旧 bin 重建。 */
-    private static final String DICT_VER = "v2";
+    private static final String DICT_VER = "v3";
 
     private DictManager() {
     }
@@ -328,6 +328,12 @@ public final class DictManager {
             parseTextBytes(baseBytes, rows);
             if (rows.isEmpty()) throw new IOException("导入词表里没解析到词条");
             map = buildMapFromRows(rows);
+            if (!singleMode) {
+                // 编码 TAB 候选词表：结构上属于「单字次选版」→ 也按单字次选
+                // （全部编码 ≤4 码、存在四码单字、且没有「四码单字+多字词」混合项；
+                //  完整首选版/小鹤音形/全拼 Rime 等有混合或长码，不会被误判）
+                singleMode = detectSingleSecondDict(map);
+            }
             if (singleMode) {
                 normalizeSingleRules(map);
             }
@@ -636,6 +642,28 @@ public final class DictManager {
     }
 
     // ================= 二进制 bin 读写 =================
+
+    /** 判断 TAB 词表结构是否属于单字次选版（无四码单字+多字词混合、编码最长 4）。 */
+    private static boolean detectSingleSecondDict(TreeMap<String, ArrayList<String>> map) {
+        int maxLen = 0;
+        boolean fourSingle = false;
+        boolean mixed = false;
+        for (java.util.Map.Entry<String, ArrayList<String>> e : map.entrySet()) {
+            String code = e.getKey();
+            if (code.length() > maxLen) maxLen = code.length();
+            if (code.length() != 4) continue;
+            ArrayList<String> ws = e.getValue();
+            boolean hs = false;
+            boolean hw = false;
+            for (String w : ws) {
+                if (isSingleHan(w)) hs = true;
+                else if (w != null && w.length() >= 2 && isPureHan(w)) hw = true;
+            }
+            if (hs) fourSingle = true;
+            if (hs && hw) mixed = true;
+        }
+        return maxLen <= 4 && fourSingle && !mixed;
+    }
 
     // ================= 单字次选版整理（手心挂接词表适配） =================
 
