@@ -454,7 +454,7 @@ public final class DictUi {
                     "每行一条，兼容百度/搜狗/手心短语挂接、Rime词库格式。\n"
                             + "例：\n"
                             + "vgrf=1,中国人能飞\n"
-                            + "中国人能飞<TAB>vgrf（词<TAB>编码，手机可用空格代替 Tab）"));
+                            + "中国人能飞\tvgrf"));
 
             final EditText et = new EditText(c);
             et.setInputType(InputType.TYPE_CLASS_TEXT
