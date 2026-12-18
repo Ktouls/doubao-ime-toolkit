@@ -2276,13 +2276,29 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   九键：高 158、下沿=rowBottom-2.25 → top=700.75、bottom=858.75
             // 键盘高度调节改变 fullH 时，高度与下沿偏移都按 fullH/154 缩放，保持完整覆盖原键。
             float vScale = fullH / 154f;
+            // 截图实测校准（底排键视觉高度 bh）：
+            //   最低 kh=700  fullH=108 → 原键高约110；旧等比 bh=104 顶边缺6px
+            //   默认 kh=878  fullH=154 → 基准 bh=149（用户认可的位置，保持不变）
+            //   最高 kh=1305 fullH=263 → 原键高约257；旧等比 bh=254 顶边缺约3px
+            // 在 fullH 108/154/263 三个实测点间线性插值，下沿公式保持不变（上下沿贴合）。
+            float baseBh;
+            if (fullH <= 108f) {
+                baseBh = 110f;
+            } else if (fullH <= 154f) {
+                baseBh = 110f + (fullH - 108f) * (149f - 110f) / (154f - 108f);
+            } else if (fullH <= 263f) {
+                baseBh = 149f + (fullH - 154f) * (257f - 149f) / (263f - 154f);
+            } else {
+                baseBh = 257f + (fullH - 263f) * (257f - 149f) / (263f - 154f);
+            }
             int bh;
             float cyUse;
             if (boardNow == 1) {
-                bh = Math.max(44, Math.round(158f * vScale));
+                // 九键以 26键校准高度按 158/149 比例跟随（基准 149→158 不变）
+                bh = Math.max(44, Math.round(baseBh * (158f / 149f)));
                 cyUse = (rowBottom - 2.25f * vScale) - bh / 2f;
             } else {
-                bh = Math.max(44, Math.round(149f * vScale));
+                bh = Math.max(44, Math.round(baseBh));
                 cyUse = (rowBottom - 1.5f * vScale) - bh / 2f;
             }
             float cx2, cx3;
@@ -2468,8 +2484,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 }
                 android.graphics.drawable.Drawable bg = v.getBackground();
                 if (bg instanceof android.graphics.drawable.GradientDrawable) {
-                    ((android.graphics.drawable.GradientDrawable) bg)
-                            .setColor(v.isPressed() ? overlayPressedColor : overlayBgColor);
+                    // 按下色由触摸监听单独控制（DOWN 变灰 / UP+post 复位）；
+                    // 不用系统 v.isPressed()，否则点击后快照刷新可能把底色残留成灰色。
+                    ((android.graphics.drawable.GradientDrawable) bg).setColor(overlayBgColor);
                 }
             } catch (Throwable ignored) {
             }
