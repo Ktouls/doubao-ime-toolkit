@@ -87,7 +87,7 @@ public final class DictUi {
             statusRef = new WeakReference<>(sub);
 
             TextView hint = new TextView(ctx);
-            hint.setText("导入词表后生效（四码自动按单字次选整理、去掉 ① 占位符）；默认无词库，「清空词库」可还原。");
+            hint.setText("支持 手心挂接 ini / 小鹤音形 txt（词<TAB>码）/ 码<TAB>候选；手心挂接按单字次选整理，其它原样保留。默认无词库。");
             hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             hint.setTextColor(dark ? 0xFF7C7C82 : 0xFF9A9A9F);
             hint.setPadding(0, Math.round(2f * d), 0, 0);

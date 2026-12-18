@@ -33,6 +33,7 @@ public final class DictManager {
     public static final String FILE_BASE_NAME = "jdh_dict_base.name";
     public static final String FILE_CUSTOM = "jdh_custom.txt";
     public static final String FILE_STATE = "jdh_dict_state";
+    public static final String FILE_MODE = "jdh_dict_mode"; // "single"=四码单字次选让位；"full"=词表原顺序（完整首选）
 
     private DictManager() {
     }
@@ -45,6 +46,34 @@ public final class DictManager {
     public static boolean hasUserDict(Context ctx) {
         try {
             return file(ctx, FILE_BASE).length() > 0 || file(ctx, FILE_CUSTOM).length() > 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static volatile String cachedMode;
+    private static volatile long cachedModeMtime = -1;
+
+    /**
+     * 当前词库是否「单字次选」模式：四码首选是汉字单字时让位到第 2 位（豆包首选第 1）。
+     * 仅手心挂接（含 ① 占位符的 code=rank,word ini）导入时自动开启；其它词表（小鹤音形 txt /
+     * 码TAB候选 / 普通 ini）为完整首选原样模式，不触发让位。
+     */
+    public static boolean isSingleSecond(android.content.Context ctx) {
+        try {
+            if (ctx == null) return false;
+            File f = file(ctx, FILE_MODE);
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != cachedModeMtime) {
+                cachedModeMtime = mt;
+                if (mt == 0L) {
+                    cachedMode = null;
+                } else {
+                    byte[] b = readAll(f);
+                    cachedMode = b == null ? null : new String(b, StandardCharsets.UTF_8).trim();
+                }
+            }
+            return "single".equals(cachedMode);
         } catch (Throwable t) {
             return false;
         }
@@ -137,10 +166,12 @@ public final class DictManager {
 
     /** 清空词库：删掉导入/自定义/状态文件，写一个空 bin（默认无词库，不注入候选）。 */
     public static void clearUserDict(Context ctx) throws Exception {
-        for (String n : new String[]{FILE_BASE, FILE_BASE_NAME, FILE_CUSTOM, FILE_STATE}) {
+        for (String n : new String[]{FILE_BASE, FILE_BASE_NAME, FILE_CUSTOM, FILE_STATE, FILE_MODE}) {
             File f = file(ctx, n);
             if (f.exists()) f.delete();
         }
+        cachedModeMtime = -1;
+        cachedMode = null;
         writeEmptyBin(file(ctx, FILE_BIN));
     }
 
@@ -161,21 +192,28 @@ public final class DictManager {
         File bf = file(ctx, FILE_BASE);
         TreeMap<String, ArrayList<String>> map;
         String baseLabel;
+        boolean singleMode = false;
         if (bf.exists() && bf.length() > 0) {
             baseLabel = baseName(ctx);
             if (baseLabel.isEmpty()) baseLabel = "导入词表";
+            byte[] baseBytes = readAll(bf);
+            String baseText = decodeText(baseBytes);
+            // 手心挂接（ini 格式 + ① 占位符）→ 单字次选整理；
+            // 其它词表（小鹤音形 词TAB码 / 码TAB候选 / 普通 ini）→ 原样保留词表顺序（完整首选）。
+            singleMode = isIniText(baseText) && baseText.indexOf('①') >= 0;
             ArrayList<Row> rows = new ArrayList<>();
-            parseTextBytes(readAll(bf), rows);
+            parseTextBytes(baseBytes, rows);
             if (rows.isEmpty()) throw new IOException("导入词表里没解析到词条");
             map = buildMapFromRows(rows);
-            // [单字次选版整理] 手心挂接词表带四码词与 ① 占位符：
-            // 四码有单字 → 只留单字与单字符符号（去掉多字词、①占位符）；
-            // 四码无单字 → 保留原样词；一~三简：全部保留（仅去掉 ① 占位符）。
-            normalizeSingleRules(map);
+            if (singleMode) {
+                normalizeSingleRules(map);
+            }
         } else {
             baseLabel = "无词库";
             map = new TreeMap<>();
         }
+        writeAll(file(ctx, FILE_MODE), (singleMode ? "single" : "full").getBytes(StandardCharsets.UTF_8));
+        cachedModeMtime = -1;
         int baseCodes = map.size();
         int totalWords = 0;
         for (ArrayList<String> l : map.values()) totalWords += l.size();
@@ -197,8 +235,8 @@ public final class DictManager {
         }
         String state = baseLabel + "|" + fmt(baseCodes) + "|" + fmt(totalAfter) + "|" + customApplied;
         writeAll(file(ctx, FILE_STATE), state.getBytes(StandardCharsets.UTF_8));
-        return "码 " + fmt(map.size()) + " / 候选 " + fmt(totalAfter)
-                + "（基础 " + baseCodes + " 码" + (customApplied > 0 ? "，自定义 " + customApplied + " 条" : "") + "）";
+        return (singleMode ? "已按单字次选整理" : "按词表原顺序") + "｜码 " + fmt(map.size()) + " / 候选 "
+                + fmt(totalAfter) + (customApplied > 0 ? "（含自定义 " + customApplied + " 条）" : "");
     }
 
     // ================= 解析 =================
@@ -252,18 +290,65 @@ public final class DictManager {
         }
     }
 
-    /** 解析文本词表（自动识别 手心挂接 ini 行 或 码TAB候选 行）。 */
+    /** 是否是 ini 文本（首条有效行是 code=rank,word 而不是 TAB 行）。 */
+    private static boolean isIniText(String txt) {
+        if (txt == null) return false;
+        String[] lines = txt.split("\n", -1);
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("#") || t.startsWith("//")) continue;
+            if (t.indexOf('\t') >= 0) return false;
+            return t.indexOf('=') > 0 && t.indexOf(',') > 0;
+        }
+        return false;
+    }
+
+    /** 像双拼编码：小写字母/单引号，长度 1..10（用于区分 码TAB词 与 词TAB码）。 */
+    private static boolean looksLikeCode(String s) {
+        if (s == null) return false;
+        s = s.trim();
+        if (s.isEmpty() || s.length() > 10) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || c == '\'')) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 解析文本词表（自动识别三种格式）：
+     * 1) 手心挂接 ini：code=rank,word；
+     * 2) 小鹤音形 txt：词&lt;TAB&gt;码（每行一个词，文件行序即该码优先顺序）；
+     * 3) 通用词表：码&lt;TAB&gt;候选1 候选2 …
+     */
     private static void parseTextBytes(byte[] data, ArrayList<Row> out) {
         if (data == null || data.length == 0) return;
         String txt = decodeText(data);
         String[] lines = txt.split("\n", -1);
+        boolean wordFirst = false;
+        boolean decided = false;
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             if (line.endsWith("\r")) line = line.substring(0, line.length() - 1);
             String t = line.trim();
             if (t.isEmpty() || t.startsWith("#") || t.startsWith("//")) continue;
-            if (t.indexOf('\t') >= 0) {
-                parseTabLine(t, i, out);
+            int tab = t.indexOf('\t');
+            if (tab >= 0) {
+                String left = t.substring(0, tab).trim();
+                String right = t.substring(tab + 1).trim();
+                if (!decided) {
+                    decided = true;
+                    wordFirst = looksLikeCode(right) && !looksLikeCode(left);
+                }
+                if (wordFirst) {
+                    // 小鹤音形官方格式：词<TAB>码
+                    String code = right.toLowerCase(Locale.ROOT);
+                    if (code.isEmpty() || code.length() > 16) continue;
+                    if (left.isEmpty()) continue;
+                    out.add(new Row(code, 1, i, left));
+                } else {
+                    parseTabLine(t, i, out);
+                }
             } else {
                 Row r = parseIniLine(t, i);
                 if (r != null) out.add(r);
@@ -304,7 +389,8 @@ public final class DictManager {
                 l = new ArrayList<>();
                 map.put(r.code, l);
             }
-            l.add(r.word);
+            // 同码同词只保留第一次出现（小鹤音形 txt 里有重复行「实施 实施」等）
+            if (!l.contains(r.word)) l.add(r.word);
         }
         return map;
     }

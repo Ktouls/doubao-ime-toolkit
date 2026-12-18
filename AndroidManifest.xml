@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.jdh.simplehe"
-    android:versionCode="32"
-    android:versionName="3.2">
+    android:versionCode="40"
+    android:versionName="4.0">
 
     <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="33" />
 
@@ -15,7 +15,7 @@
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="为小鹤双拼提供简单鹤的首选置顶与精确上屏，其余候选完整保留豆包原生结果。" />
+            android:value="豆包输入法增强：自定义词库（常用语接口注入，支持手心挂接/小鹤音形/码TAB词表）与候选覆盖键 2/3（23 互换）。" />
         <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:value="com.bytedance.android.doubaoime" />
     </application>
