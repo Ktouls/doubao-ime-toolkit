@@ -238,6 +238,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static android.view.View overlayBtn2;
     private static android.view.View overlayBtn3;
     private static volatile int overlayShownCount = -1;
+    /** 豆包功能菜单（ToolboxKeyboardView）是否显示中：显示期间强制隐藏/压制覆盖键 2/3。 */
+    private static volatile boolean toolboxPanelVisible = false;
     private static android.os.Handler uiHandler;
     /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
     private static volatile String barCode = "";
@@ -338,6 +340,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         hookCommitText(lp.classLoader);
         hookKeyboardTouch(lp.classLoader);
+        hookToolboxPanel();
         hookImeLifecycle(lp.classLoader);
         installTypefaceCache(lp.classLoader);
         hookLoginForceSms(lp.classLoader);
@@ -1883,6 +1886,41 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 豆包功能菜单（ToolboxKeyboardView：语音输入/表情/键盘选择/智能整理/常用语/剪贴板/定制工具栏/手写找字）：
+     * 打开时立刻隐藏覆盖键 2/3，并在其可见期间持续压制（desiredOverlayCount/applyOverlayNow 检查 toolboxPanelVisible）。
+     * 该菜单通过 View.setVisibility(0) 显示，没有单独 show 方法可挂。
+     */
+    private static void hookToolboxPanel() {
+        try {
+            XposedBridge.hookAllMethods(android.view.View.class, "setVisibility", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object self = param.thisObject;
+                        if (self == null || param.args == null || param.args.length < 1
+                                || !(param.args[0] instanceof Integer)) return;
+                        String cn = self.getClass().getName();
+                        if (!cn.contains("ToolboxKeyboardView")) return;
+                        int vis = (Integer) param.args[0];
+                        if (vis == android.view.View.VISIBLE) {
+                            toolboxPanelVisible = true;
+                            hideOverlay();
+                            if (cfgDebug) HeLog.f("OVL", "Toolbox 菜单打开 -> 隐藏覆盖键");
+                        } else if (vis == android.view.View.GONE || vis == android.view.View.INVISIBLE) {
+                            toolboxPanelVisible = false;
+                            if (cfgDebug) HeLog.f("OVL", "Toolbox 菜单关闭 vis=" + vis);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            HeLog.f("INIT", "Toolbox 功能菜单 Hook(View.setVisibility) 已安装");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "Toolbox 菜单 Hook 失败: " + t);
+        }
+    }
+
     /** 输入框切换/收起键盘等生命周期：立刻隐藏覆盖键（新输入框有候选时再由快照显示）。 */
     private static void hookImeLifecycle(ClassLoader loader) {
         try {
@@ -2029,6 +2067,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static int desiredOverlayCount() {
         if (!isOverlayEnabled()) return 0;
+        if (toolboxPanelVisible) return 0;
         if (overlaySuppressed) return 0;
         if (!isAllowedBoard()) return 0;
         // 注意：不要用 KeyboardJni.hasPreedit()（= SelectionTracker.composingLength>0）做闸门。
@@ -2119,7 +2158,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void requestOverlayUpdate(int count) {
         overlaySuppressed = false;
-        if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled())) count = 0;
+        if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled() || toolboxPanelVisible)) count = 0;
         overlayShownCount = count;
         try {
             if (uiHandler == null) uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -2167,7 +2206,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             android.view.View kb = kbViewRef != null ? kbViewRef.get() : null;
             if (kb == null) { logOverlayState("kb=null count=" + count); return; }
             if (overlaySuppressed) count = 0;
-            if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled())) count = 0;
+            if (count >= 2 && (!isAllowedBoard() || !isOverlayEnabled() || toolboxPanelVisible)) count = 0;
             if (!kb.isShown() || kb.getWindowVisibility() != android.view.View.VISIBLE) count = 0;
             android.view.ViewParent vp = kb.getParent();
             if (!(vp instanceof android.view.ViewGroup)) {
@@ -2232,8 +2271,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 用户四次实测：26键等顶部还差 0.5px、九键还差 1.5px，按下沿保持继续上移：
             //   26键：高 fullH-5=149、中心 +1.0 → top=710.5（上移0.5）
             //   九键再补 0.5px：高 fullH+4=158、中心 -4.25 → top=700.75
-            int bh = Math.max(44, fullH - (boardNow == 1 ? -4 : 5));
-            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 4.25f) : (rowTop + fullH / 2f + 1.0f);
+            // 以默认高度（KeyboardView h=878、fullH=154）实测完美位置为基准，按键盘高度等比缩放：
+            //   默认/英文/五笔：高 149、下沿=rowBottom-1.5 → top=710.5、bottom=859.5
+            //   九键：高 158、下沿=rowBottom-2.25 → top=700.75、bottom=858.75
+            // 键盘高度调节改变 fullH 时，高度与下沿偏移都按 fullH/154 缩放，保持完整覆盖原键。
+            float vScale = fullH / 154f;
+            int bh;
+            float cyUse;
+            if (boardNow == 1) {
+                bh = Math.max(44, Math.round(158f * vScale));
+                cyUse = (rowBottom - 2.25f * vScale) - bh / 2f;
+            } else {
+                bh = Math.max(44, Math.round(149f * vScale));
+                cyUse = (rowBottom - 1.5f * vScale) - bh / 2f;
+            }
             float cx2, cx3;
             int bw2, bw3;
             if (boardNow == 1) {
