@@ -31,7 +31,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
- * 简单鹤音形挂载 3.8-log11（xhyx：完整版方案 + flypy 官方手机码表）。
+ * 简单鹤音形挂载 3.8-log11。
  *
  * <p>策略：<b>该码下简单鹤的全部候选排在最前，豆包自己的候选原样接在后面</b>，
  * 一个都不删。空格按简单鹤首选上屏。
@@ -55,7 +55,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static final String TARGET = "com.bytedance.android.doubaoime";
     private static final String KEYBOARD_JNI = TARGET + ".KeyboardJni";
     private static final String IC_WRAPPER = "com.bytedance.android.input.editor.InputConnectionWrapper";
-    private static final String MODULE_PKG = "com.jdh.xhyx";
+    private static final String MODULE_PKG = "com.jdh.simplehe";
     private static final String DICT_ASSET = "assets/jdh_dict_multi.txt";
 
     private static final String CONFIG_FILE = "/sdcard/Download/jdh_config";
@@ -170,13 +170,19 @@ public final class HeEntry implements IXposedHookLoadPackage {
         final String code;
         final String[] shown;
         final int own;
+        /** 简单鹤候选在 shown 里的起始下标（四码单字让位时为 1）。 */
+        final int ownStart;
         final String engineFirst;
+        /** 合并格下标 -> 豆包原生候选下标（-1=该格是模块注入的简单鹤词，原生无对应候选）。 */
+        final int[] origIdx;
 
-        Paint(String code, String[] shown, int own, String engineFirst) {
+        Paint(String code, String[] shown, int own, int ownStart, String engineFirst, int[] origIdx) {
             this.code = code;
             this.shown = shown;
             this.own = own;
+            this.ownStart = ownStart;
             this.engineFirst = engineFirst;
+            this.origIdx = origIdx;
         }
 
         String first() {
@@ -231,6 +237,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     /** 候选栏最近一次快照的原始编码/原始候选（含模块未注入的长编码状态）。 */
     private static volatile String barCode = "";
     private static volatile String[] barWords;
+    private static volatile int[] barOrigIdx;
     /** 最近一次快照的豆包原生候选词（merge 前的 args[2]），用于判断某格是否被模块改写过。 */
     private static volatile String[] origWords;
     /** 覆盖键/劫持点击自己调用 onCandidateBarItemButtonUp 时置位，避免 onCandidateUp 递归劫持。 */
@@ -274,7 +281,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         HeLog.initAndReport("INIT");
         loadConfig();
-        HeLog.f("INIT", "简单鹤音形挂载 3.8-log11 xhyx | 进程=" + lp.processName
+        HeLog.f("INIT", "简单鹤音形挂载 3.8-log11 | 进程=" + lp.processName
                 + " 开关=" + (cfgEnabled ? "ON" : "OFF")
                 + " 全塞=" + (cfgMergeAll ? "ON" : "OFF")
                 + " 上限=" + cfgMaxTotal
@@ -652,6 +659,83 @@ public final class HeEntry implements IXposedHookLoadPackage {
         loader.start();
     }
 
+    /**
+     * 是否是汉字单字（不含多字词、不含符号）。
+     * 四码时只要简单鹤首选是单字，不论常用还是生僻，一律让位到第 2 位：
+     * 手机上四码打单词远多于单个字，固定位次比"猜它常不常用"更省心。
+     */
+    private static boolean isHanChar(String w) {
+        // 必须按 code point 判断：扩展 B 区及以上的汉字（如 𫵷 U+2BD77）
+        // 在 Java 里一个字符占 2 个 char，String.length() 会是 2。
+        // 早先写成 length()!=1 直接 return false，导致这类字的码永远不触发让位。
+        if (w == null || w.isEmpty()) return false;
+        if (w.codePointCount(0, w.length()) != 1) return false;
+        int c = w.codePointAt(0);
+        return (c >= 0x3400 && c <= 0x4DBF)      // 扩展 A
+                || (c >= 0x4E00 && c <= 0x9FFF)  // 基本区
+                || (c >= 0xF900 && c <= 0xFAFF)  // 兼容汉字
+                || (c >= 0x20000 && c <= 0x323AF); // 扩展 B–H
+    }
+
+    private static InputStream openAsset(String asset) {
+        try {
+            ClassLoader cl = HeEntry.class.getClassLoader();
+            if (cl != null) {
+                InputStream in = cl.getResourceAsStream(asset);
+                if (in != null) return in;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.security.ProtectionDomain domain = HeEntry.class.getProtectionDomain();
+            java.security.CodeSource source = domain != null ? domain.getCodeSource() : null;
+            if (source != null && source.getLocation() != null) {
+                File apk = new File(source.getLocation().toURI());
+                if (apk.isFile()) {
+                    java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk);
+                    java.util.zip.ZipEntry e = zip.getEntry(asset);
+                    if (e != null) {
+                        final java.util.zip.ZipFile z = zip;
+                        return new java.io.FilterInputStream(zip.getInputStream(e)) {
+                            @Override
+                            public void close() throws java.io.IOException {
+                                try { super.close(); } finally { z.close(); }
+                            }
+                        };
+                    }
+                    zip.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String[] dirs = {"/data/app", "/data/app-lib", "/mnt/asec"};
+        for (String dir : dirs) {
+            File[] apps = new File(dir).listFiles();
+            if (apps == null) continue;
+            for (File app : apps) {
+                if (!app.getName().contains(MODULE_PKG)) continue;
+                File apk = app.isDirectory() ? new File(app, "base.apk") : app;
+                if (!apk.isFile()) continue;
+                try {
+                    java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk);
+                    java.util.zip.ZipEntry e = zip.getEntry(asset);
+                    if (e != null) {
+                        final java.util.zip.ZipFile z = zip;
+                        return new java.io.FilterInputStream(zip.getInputStream(e)) {
+                            @Override
+                            public void close() throws java.io.IOException {
+                                try { super.close(); } finally { z.close(); }
+                            }
+                        };
+                    }
+                    zip.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
     private static InputStream openDict() {
         try {
             ClassLoader cl = HeEntry.class.getClassLoader();
@@ -890,6 +974,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         overlaySuppressed = false;
         barCode = "";
         barWords = null;
+        barOrigIdx = null;
         origWords = null;
         if (args == null || args.length <= ARG_MODE) {
             resetPartialSelection();
@@ -927,6 +1012,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
         // 供覆盖键「2/3」在纯豆包候选状态下也能选第 2/第 3 个。
         barCode = code;
         barWords = words.clone();
+        barOrigIdx = new int[words.length];
+        for (int _i = 0; _i < words.length; _i++) barOrigIdx[_i] = _i;
         origWords = words.clone();
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
@@ -1013,18 +1100,39 @@ public final class HeEntry implements IXposedHookLoadPackage {
             spaceArmed = false;
         }
 
+        // 四码单字让位：简单鹤首选是汉字单字时，豆包首选占第 1 位，该字固定排第 2。
+        // 不分常用/生僻——位置统一，不必再判断它常不常用。词与符号仍然占第 1 位。
+        boolean demote = false;
+        String mineFirst = mine[0];
+        if (code.length() == 4 && isHanChar(mineFirst)
+                && words.length > 0 && words[0] != null && !words[0].isEmpty()
+                && !words[0].equals(mineFirst)) {
+            demote = true;
+        }
+
         int cap = Math.min(maxTotal, own + words.length);
         String[] buf = new String[cap];
         int[] origIdx = new int[cap];
-        System.arraycopy(mine, 0, buf, 0, own);
-        Arrays.fill(origIdx, 0, own, -1);
-        int total = own;
+        int total = 0;
+        int wordFrom = 0;
+        if (demote) {
+            buf[total] = words[0];
+            origIdx[total] = 0;
+            total++;
+            wordFrom = 1;
+        }
+        System.arraycopy(mine, 0, buf, total, own);
+        Arrays.fill(origIdx, total, total + own, -1);
+        int ownStart = total;
+        total += own;
 
-        for (int j = 0; j < words.length; j++) {
+        for (int j = wordFrom; j < words.length; j++) {
             if (total >= cap) break;
             String word = words[j];
             if (word == null || word.isEmpty()) continue;
-            if (containsWord(buf, own, word)) continue;
+            // 只跟“简单鹤自己那几格”去重；豆包自己的重复项（如 表情图「😊mua」与普通「mua」文字相同、
+            // kind 不同）必须保留，否则 kind=2 的表情包入口会被当重复词删掉（3.8-log11 单版复现消失的原因）。
+            if (containsRange(buf, ownStart, ownStart + own, word)) continue;
             buf[total] = word;
             origIdx[total] = j;
             total++;
@@ -1079,9 +1187,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
-        lastPaint = new Paint(code, shown, own, engineFirst);
+        lastPaint = new Paint(code, shown, own, ownStart, engineFirst, origIdx);
         barCode = code;
         barWords = shown.clone();
+        barOrigIdx = origIdx.clone();
         syncOverlayState();
         if (cfgDebug) {
             HeLog.f("DIAG", "编码=" + code + " 来源kind=" + joinInt(args, ARG_RENDER_TYPE, 14)
@@ -1096,10 +1205,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
             HeLog.f("SNAP", "编码=" + code + " 精确=" + exact + " 模式=" + lastMode
                     + " 简单鹤" + own + "格=" + joinList(mine, 8)
                     + " 豆包" + words.length + "格首=" + engineSnap
-                    + " 合并=" + joinList(shown, 12) + " 种子=格" + seed);
+                    + " 合并=" + joinList(shown, 12) + " 种子=格" + seed + " 让位=" + demote);
         }
 
         if (cfgDebug && exact) {
+            if (demote) HeLog.throttled("DEMOTE", "编码=" + code + " 单字[" + mineFirst + "]让位，豆包首选[" + words[0] + "]在前");
             HeLog.throttled("EXACT", "[全塞]编码=" + code + " 简单鹤" + own + "格 + 豆包"
                     + (shown.length - own) + "格 = " + shown.length
                     + " 注入格种子=格" + seed);
@@ -1181,6 +1291,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static boolean containsWord(String[] arr, int count, String target) {
         for (int i = 0; i < count; i++) {
+            if (target.equals(arr[i])) return true;
+        }
+        return false;
+    }
+
+    /** 在 buf[from,to) 范围内查找 target，用于只对简单鹤段去重。 */
+    private static boolean containsRange(String[] arr, int from, int to, String target) {
+        for (int i = Math.max(0, from); i < Math.min(to, arr.length); i++) {
             if (target.equals(arr[i])) return true;
         }
         return false;
@@ -1451,6 +1569,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                         // 不清的话清空编码后仍按旧候选数显示覆盖键。
                                         barWords = null;
                                         barCode = "";
+                                        barOrigIdx = null;
                                         origWords = null;
                                         clearExact();
                                         logOverlayState("hide updateComposition空编码");
@@ -2017,14 +2136,24 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 合并格下标 -> 豆包原生候选下标（注入格返回 -1）。 */
+    private static int nativeIndexFor(int mergedIdx) {
+        Paint p = lastPaint;
+        int[] oi = (p != null && p.origIdx != null) ? p.origIdx : barOrigIdx;
+        if (oi != null && mergedIdx >= 0 && mergedIdx < oi.length) return oi[mergedIdx];
+        return -1;
+    }
+
     private static void invokeNativeClick(int index, String code, String word) {
-        // 1.5.10 原生 onCandidateBarItemButtonUp 对第 9/10 格(idx 8/9)不会真正提交，也不清编码；
-        // 之前直接调 executeCommit 模板虽然能把字面词上屏，但豆包引擎的预编辑/候选状态还停在旧编码
-        // (ofyu) 上，之后打字会接在 ofyu 后面(变成 ofyuofyu)。这两格改为借一个能正常提交的槽位
-        // 走完整原生点击流程，提交文本通过 forcedClickTarget 对齐成用户看到的显示词，编码随之正常清空。
-        int replayIdx = index;
-        boolean adapted = (index == 8 || index == 9);
-        if (adapted) {
+        // 传入的 index 是「合并后显示格」下标。豆包原生 onCandidateBarItemButtonUp 按自己的
+        // 候选下标取词，所以必须换算成原生下标；否则插入简单鹤词后下标错位，
+        // 点第3格(合并索引2)会取到原生第3格(如 xrze 的"选")，提交后剩尾段(ze)还得再选。
+        int nativeIdx = nativeIndexFor(index);
+        boolean injected = (nativeIdx < 0);
+        int replayIdx;
+        if (injected) {
+            // 该格是模块注入的简单鹤词，原生无对应候选：借一个能正常提交的原生槽位走原生点击，
+            // 提交文本用 forcedClickTarget 对齐成显示词，编码随之正常清空（避免直接 executeCommit 不清编码）。
             replayIdx = -1;
             String[] shown = null;
             Paint p = lastPaint;
@@ -2032,8 +2161,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
             else if (barWords != null) shown = barWords;
             if (shown != null) {
                 for (int j = 0; j < Math.min(8, shown.length); j++) {
+                    int nj = nativeIndexFor(j);
+                    if (nj < 0) continue;
                     String s = shown[j];
-                    if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = j; break; }
+                    if (s != null && !s.isEmpty() && !"手写找字".equals(s)) { replayIdx = nj; break; }
                 }
             }
             if (replayIdx < 0) replayIdx = 0;
@@ -2041,6 +2172,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
             clickTarget = word;
             clickOrigin = "";
             clickAt = System.currentTimeMillis();
+        } else {
+            replayIdx = nativeIdx;
+            // 非注入格：原生会提交正确词，清掉可能残留的对齐值，避免 onExecuteCommit 误替换。
+            clickTarget = "";
+            clickOrigin = "";
         }
         boolean invoked = false;
         try {
@@ -2057,19 +2193,20 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     invoked = true;
                 } finally {
                     selfInvokingCandidate = false;
-                    if (adapted) forcedClickTarget = "";
+                    if (injected) forcedClickTarget = "";
                 }
                 if (cfgDebug) {
-                    HeLog.f("OVERLAY", "重放候选点击 index=" + index + (adapted ? "(改用格" + replayIdx + ")" : "")
+                    HeLog.f("OVERLAY", "重放候选点击 index=" + index + " 原生=" + nativeIdx
+                            + (injected ? "(注入格借原生" + replayIdx + ")" : "")
                             + " 码=" + code + " 词=[" + word + "] 成功 args="
                             + java.util.Arrays.toString(a));
                 }
             }
         } catch (Throwable t) {
-            if (adapted) forcedClickTarget = "";
+            if (injected) forcedClickTarget = "";
             HeLog.f("ERR", "重放候选点击失败 index=" + index + " 词=" + word + " : " + t);
         }
-        if (invoked || !adapted) return;
+        if (invoked || !injected) return;
         // 兜底：重放失败时仍用 executeCommit 模板直接提交（至少词能上屏）
         try {
             Class<?> kc = keyboardClassRef;
@@ -2125,37 +2262,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
         overlayShownCount = 0;
         hideOverlay();
         if (cfgDebug) {
-            HeLog.f("OVERLAY", "点击覆盖键 index=" + index + " 码=" + code
-                    + " 词=[" + word + "] 画面=" + joinList(list, 8));
+            HeLog.f("OVERLAY", "点击覆盖键 index=" + index + " 原生=" + nativeIndexFor(index)
+                    + " 码=" + code + " 词=[" + word + "] 画面=" + joinList(list, 8));
         }
-        boolean done = false;
-        try {
-            Method m = candUpMethodRef;
-            Class<?> kc = keyboardClassRef;
-            if (m != null && kc != null) {
-                Method getInst = kc.getDeclaredMethod("getKeyboardJni");
-                getInst.setAccessible(true);
-                Object inst = getInst.invoke(null);
-                Object[] a = buildCandidateUpArgs(code, index, word);
-                selfInvokingCandidate = true;
-                try {
-                    m.invoke(inst, a);
-                } finally {
-                    selfInvokingCandidate = false;
-                }
-                done = true;
-                if (cfgDebug) {
-                    HeLog.f("OVERLAY", "注入 onCandidateBarItemButtonUp 成功 args="
-                            + java.util.Arrays.toString(a));
-                }
-            }
-        } catch (Throwable t) {
-            HeLog.f("ERR", "覆盖键选词调用失败: " + t);
-        }
-        if (!done) {
-            HeLog.f("ERR", "覆盖键选词未执行 index=" + index);
-            requestOverlayUpdate(list.length);
-        }
+        invokeNativeClick(index, code, word);
     }
 
     private static Object[] buildCandidateUpArgs(String code, int index, String word) {
@@ -2265,6 +2375,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + " a11=" + (args.length > 11 ? args[11] : "-")
                     + (overThreshold ? " ← 已超阈值，豆包会当长按处理" : ""));
         }
+
+        // 我们自己注入的点击（覆盖键/劫持重放）：跳过 hijack 与 clickTarget 对齐设置，
+        // 否则会用原生索引去查合并列表，把对齐词写成错位的注入词（如 xrze 选第3格"选则"
+        // 被误对齐成"蔙"）。对齐词已由 invokeNativeClick 按显示词设好，这里不覆盖。
+        if (selfInvokingCandidate) return;
 
         // 所有普通候选点击（kind=0）统一由模块按“显示词”重放 onCandidateBarItemButtonUp：
         // 1.5.10 原生点击对某些 id / 分页格会走特殊分支，只把词塞进预编辑而不提交
@@ -2663,7 +2778,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             });
             // 1.5.8+：空格键改为独立触摸组件，上屏走 native commitForSpace /
             // commitForSpaceDoubleClick，不再经过 DoFunctionKey 的 key=3 分支。
-            // 在它们调用前布防，后面 DoCommit / commitText 两道闸才能接住替换。
+            // 在它们调用前布防，后面 DoCommit / executeCommit 出口才能接住替换。
             // 1.5.7 没有这些方法时 findMethod 返回 null，自动跳过，保持兼容。
             Method space = findMethod(keyboard, "commitForSpace");
             if (space != null) {
@@ -3036,9 +3151,6 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (comp == null || comp.isEmpty()) return false;
         long at = composingAt;
         if (at <= 0 || now - at > cfgStaleGuardMs) return false;
-        // 豆包编码栏会插入单引号分隔音节（如 da'j），而快照编码来自另一路、是无引号的 daj。
-        // 直接比较会把同一码误判成"快照陈旧"，导致带形码时空格永远不替换（上屏豆包首选）。
-        // 比较前统一去掉单引号；真正的新码（dajx vs daj）仍能识别为陈旧，保护不失效。
         String cur = normalizeCode(comp);
         if (cur.isEmpty() || !isTypingCode(cur)) return false;
         String snap = normalizeCode(paint.code);
