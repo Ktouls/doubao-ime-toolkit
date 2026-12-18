@@ -2229,9 +2229,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
             int layoutStyle = kbdLayoutStyle(kb.getContext());
             int boardNow = currentBoardType();
-            // 九键：左右/下沿已对齐，仅顶边比原键短 2px → 高度回到 fullH-1(153)，中心上移 1px 保持下沿不动
-            int bh = Math.max(44, fullH - (boardNow == 1 ? 1 : 11));
-            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 1.5f) : cy;
+            // 九键：左右/下沿已对齐，顶边再补 1px → 高度 fullH(154)，中心上移 0.5px 保持下沿不动
+            int bh = Math.max(44, fullH - (boardNow == 1 ? 0 : 11));
+            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f - 2.0f) : cy;
             float cx2, cx3;
             int bw2, bw3;
             if (boardNow == 1) {
