@@ -1430,9 +1430,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             if (j >= 0 && j < src.length) {
                 copy[i] = src[j];
             } else {
-                // [常用语接口] 注入格来自常用语候选（渲染类型 8），重排后保持常用语 View（角标）。
-                // （原版内置词库版这里用 normal，会把常语格画成普通候选、丢掉常用语角标）
-                copy[i] = RENDER_TYPE_COMMON_PHRASE;
+                // 补全/注入格（快照里没有对应原格）按普通候选渲染；原版即用 normal。
+                // 若设成 8（常用语 View）会与引擎原生常用语列表冲突/重复渲染。
+                copy[i] = normal;
             }
         }
         args[ARG_RENDER_TYPE] = copy;

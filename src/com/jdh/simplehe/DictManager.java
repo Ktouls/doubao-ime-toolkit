@@ -256,8 +256,11 @@ public final class DictManager {
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i].trim();
             if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue;
-            if (parseIniLine(line, 0) == null) {
-                return "第 " + (i + 1) + " 行格式不对（应如：vgrf=1,中国人能飞）";
+            Row r = parseIniLine(line, 0);
+            if (r == null) r = parseSogouLine(line, 0);
+            if (r == null) r = parseSpaceRimeLine(line, 0);
+            if (r == null) {
+                return "第 " + (i + 1) + " 行格式不对（应如：vgrf=1,中国人能飞 或 中国人能飞 vgrf）";
             }
         }
         return null;
@@ -417,6 +420,20 @@ public final class DictManager {
         return new Row(code, rank, seq, word);
     }
 
+    /** Rime 风格「词 编码」单行（用空格代替 TAB，方便手动编辑）。 */
+    private static Row parseSpaceRimeLine(String line, int seq) {
+        if (line == null) return null;
+        if (line.indexOf('=') >= 0 || line.indexOf(',') >= 0 || line.indexOf('\t') >= 0) return null;
+        int sp = line.lastIndexOf(' ');
+        if (sp <= 0) return null;
+        String rawCode = line.substring(sp + 1).trim();
+        String word = line.substring(0, sp).trim();
+        if (word.isEmpty() || rawCode.isEmpty() || !looksLikeCode(rawCode) || !containsHan(word)) return null;
+        String code = normCode(rawCode);
+        if (code.isEmpty() || code.length() > 32 || isPlaceholderWord(word)) return null;
+        return new Row(code, 1, seq, word);
+    }
+
     private static void parseTabLine(String line, int seq, ArrayList<Row> out) {
         String[] parts = line.split("\t");
         if (parts.length < 2) return;
@@ -538,6 +555,7 @@ public final class DictManager {
             } else {
                 Row r = parseIniLine(t, i);
                 if (r == null) r = parseSogouLine(t, i);
+                if (r == null) r = parseSpaceRimeLine(t, i);
                 if (r != null) out.add(r);
             }
         }
