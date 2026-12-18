@@ -1138,7 +1138,21 @@ public final class HeEntry implements IXposedHookLoadPackage {
             clearExact();
             return;
         }
-        // 无论是否双拼模式、是否注入（全拼/九键/五笔/长编码/纯豆包候选），
+        // 九键/英文/手写/笔画等不支持自定义词库的模式：把 native 常用语接口注入的
+        // 常用语格（renderType=8）从快照里剔除，避免词库候选串到不支持的模式。
+        boolean dictMode = isSupportedInputMode(lastMode);
+        if (!dictMode) {
+            try {
+                words = stripCommonPhraseCells(args, words);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (words == null || words.length == 0) {
+            resetPartialSelection();
+            clearExact();
+            return;
+        }
+        // 无论是否词库模式（全拼/九键/英文/五笔/长编码/纯豆包候选），
         // 都先记住候选栏真实内容，供覆盖键「2/3」选第 2/第 3 个。
         barCode = code;
         barWords = words.clone();
@@ -1146,7 +1160,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         for (int _i = 0; _i < words.length; _i++) barOrigIdx[_i] = _i;
         origWords = words.clone();
 
-        if (!isSupportedInputMode(lastMode)) {
+        if (!dictMode) {
             resetPartialSelection();
             clearExact();
             return;
@@ -1270,6 +1284,67 @@ public final class HeEntry implements IXposedHookLoadPackage {
         for (int i = 0; i < m; i++) { if (i > 0) sb.append('|'); sb.append(a[i]); }
         if (a.length > m) sb.append("|…+").append(a.length - m);
         return sb.append(']').toString();
+    }
+
+    /**
+     * 不支持自定义词库的输入模式（九键/英文/手写/笔画等）：剔除快照里 native 常用语接口注入的
+     * 常用语格（renderType=8），同步 words/ids/types/aux/renderType/首格标志等数组长度。
+     */
+    private static String[] stripCommonPhraseCells(Object[] args, String[] words) {
+        if (args == null || words == null || words.length == 0) return words;
+        int[] rt = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
+                ? (int[]) args[ARG_RENDER_TYPE] : null;
+        if (rt == null) return words;
+        int n = Math.min(words.length, rt.length);
+        int drop = 0;
+        for (int i = 0; i < n; i++) {
+            if (rt[i] == RENDER_TYPE_COMMON_PHRASE) drop++;
+        }
+        if (drop == 0) return words;
+        int keepN = 0;
+        int[] keep = new int[words.length];
+        for (int i = 0; i < words.length; i++) {
+            if (i < n && rt[i] == RENDER_TYPE_COMMON_PHRASE) continue;
+            keep[keepN++] = i;
+        }
+        if (keepN == 0) {
+            // 全部都是词库候选：清空快照候选
+            args[ARG_WORDS] = new String[0];
+            if (args.length > ARG_IDS) args[ARG_IDS] = new int[0];
+            if (args.length > ARG_TYPES) args[ARG_TYPES] = new int[0];
+            if (args.length > ARG_RENDER_TYPE) args[ARG_RENDER_TYPE] = new int[0];
+            if (args.length > ARG_AUX_1) args[ARG_AUX_1] = new String[0];
+            if (args.length > ARG_AUX_2) args[ARG_AUX_2] = new String[0];
+            if (args.length > ARG_AUX_3) args[ARG_AUX_3] = new String[0];
+            return new String[0];
+        }
+        String[] kept = new String[keepN];
+        int[] origIdx = new int[keepN];
+        for (int k = 0; k < keepN; k++) {
+            origIdx[k] = keep[k];
+            kept[k] = words[keep[k]];
+        }
+        int[] ids = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
+        int[] types = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
+        int seed = 0;
+        if (types != null) {
+            for (int i = 0; i < Math.min(types.length, words.length); i++) {
+                if (types[i] == 1) { seed = i; break; }
+            }
+        }
+        if (ids != null && types != null) {
+            resizeArrays(args, kept, words.length, ids, types, seed);
+        } else {
+            for (int i = 0; i < words.length; i++) {
+                words[i] = i < keepN ? kept[i] : "";
+            }
+        }
+        syncAuxArray(args, ARG_AUX_1, origIdx, keepN);
+        syncAuxArray(args, ARG_AUX_2, origIdx, keepN);
+        syncAuxArray(args, ARG_AUX_3, origIdx, keepN);
+        syncRenderType(args, rt, origIdx, keepN);
+        syncFirstFlag(args, origIdx, keepN);
+        return kept;
     }
 
     private static void merge(Object[] args, String code, String[] words, String[] mine,
@@ -1574,9 +1649,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** 自定义词库支持的输入模式：全拼26(kPinyin26=0)、拼音9键(1)、双拼(3)、五笔(6)。 */
+    /** 自定义词库支持的输入模式：全拼26(kPinyin26=0)、双拼(3)、五笔(6)。九键(1)/英文(2)不支持词库。 */
     private static boolean isSupportedInputMode(int mode) {
-        return mode == 0 || mode == 1 || mode == 3 || mode == 6;
+        return mode == 0 || mode == 3 || mode == 6;
     }
 
     private static boolean isTypingCode(String code) {
@@ -1991,14 +2066,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
         /**
-     * 覆盖键 2/3 支持的键盘板式：拼音26键/双拼（kPinyin26=0）、拼音九键（kPinyin9=1）、五笔（kWubi=7）。
-     * 英文/符号/数字/手写/笔画等其它板式不显示。
+     * 覆盖键 2/3 支持的键盘板式：拼音26键/双拼（kPinyin26=0）、拼音九键（kPinyin9=1）、
+     * 英文26键（kEnglish26=2）、五笔（kWubi=7）。
+     * 符号/数字/手写/笔画等其它板式不显示。
      * -1 表示拿不到板式，保守放行。
      */
     private static boolean isAllowedBoard() {
         int bt = currentBoardType();
         if (bt < 0) return true;
-        return bt == 0 || bt == 1 || bt == 7;
+        return bt == 0 || bt == 1 || bt == 2 || bt == 7;
     }
 
     /** 当前是否仍有组合/预编辑状态（KeyboardJni.hasPreedit 静态方法）。拿不到时保守返回 true。 */
@@ -2153,12 +2229,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 圆角半径≈18（0.123×bh）。布局 2 用户要求 2 在「，」、3 在「。」。
             int layoutStyle = kbdLayoutStyle(kb.getContext());
             int boardNow = currentBoardType();
-            int bh = Math.max(44, fullH - 11);
+            int bh = Math.max(44, fullH - (boardNow == 1 ? 1 : 11));
+            float cyUse = (boardNow == 1) ? (rowTop + fullH / 2f) : cy;
             int cx2, bw2, cx3, bw3;
             if (boardNow == 1) {
-                // 拼音九键：底排为 符号 / 123 / 空格 / 中英；2/3 放在空格左右两侧
-                cx2 = Math.round(kw * 0.3400f); bw2 = Math.max(44, Math.round(kw * 0.1000f));
-                cx3 = Math.round(kw * 0.6000f); bw3 = Math.max(44, Math.round(kw * 0.1000f));
+                // 拼音九键（1200 宽截图实测）：底排为 符号 / 123(233..368) / 空格 / 中英(831..966) / 搜索；
+                // 键高 153（比 26 键高、整体偏下）。2 盖在「123」键、3 盖在「中/英」键上，尺寸对齐原键。
+                cx2 = Math.round(kw * 0.2504f); bw2 = Math.max(44, Math.round(kw * 0.1133f));
+                cx3 = Math.round(kw * 0.7488f); bw3 = Math.max(44, Math.round(kw * 0.1133f));
             } else if (layoutStyle == 2) {
                 cx2 = Math.round(kw * 0.3021f); bw2 = Math.max(44, Math.round(kw * 0.0850f));
                 cx3 = Math.round(kw * 0.6963f); bw3 = Math.max(44, Math.round(kw * 0.0850f));
@@ -2171,8 +2249,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 cx2 = Math.round(kw * 0.2546f); bw2 = Math.max(44, Math.round(kw * 0.0917f));
                 cx3 = Math.round(kw * 0.7317f); bw3 = Math.max(44, Math.round(kw * 0.0942f));
             }
-            layoutOverlayPx(overlayBtn2, kb, cx2, cy, bw2, bh);
-            layoutOverlayPx(overlayBtn3, kb, cx3, cy, bw3, bh);
+            layoutOverlayPx(overlayBtn2, kb, cx2, cyUse, bw2, bh);
+            layoutOverlayPx(overlayBtn3, kb, cx3, cyUse, bw3, bh);
             updateOverlayStyle(kb);
             overlayBtn2.setVisibility(count >= 2 ? android.view.View.VISIBLE : android.view.View.GONE);
             overlayBtn3.setVisibility(count >= 3 ? android.view.View.VISIBLE : android.view.View.GONE);
