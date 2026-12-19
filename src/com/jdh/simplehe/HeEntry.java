@@ -2355,10 +2355,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   底排顶 = 0.745*h + 56，底 = h - 20（KeyboardView 内坐标）。
             // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
             int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
-            // 键盘底部留白随设备/全面屏形态不同（小米 480dpi e()=20，其他机型可能为 0），
-            // 取 InputViewModel.e()；读不到时按键盘高度等比回退到 20px@858。
-            int eInset = ivmBottomInset(kb);
-            float bottomPad = eInset >= 0 ? (float) eInset : (20f * kh / 858f);
+            // 底部留白：小米实测 kh 700~1305 恒为 20px（保持不变）；
+            // 更矮的键盘（未校准，如他机 kh=527）按键盘高度等比缩小（527 → 约 12px）。
+            float bottomPad = kh < 700 ? (20f * kh / 858f) : 20f;
             int rowBottom = (int) Math.round(kh - bottomPad) + 3;
             int fullH = Math.max(48, rowBottom - rowTop);
             float cy = rowTop + fullH / 2f + 2.5f;
