@@ -1997,6 +1997,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
                             lastKbTouchH = v.getHeight();
                         }
                         if (!cfgDebug) return;
+                        probeIvm(v);
                         HeLog.f("TOUCH", "a=" + a + " x=" + (int) ev.getX() + " y=" + (int) ev.getY()
                                 + " rawX=" + (int) ev.getRawX() + " rawY=" + (int) ev.getRawY()
                                 + " w=" + v.getWidth() + " h=" + v.getHeight()
@@ -2215,6 +2216,88 @@ public final class HeEntry implements IXposedHookLoadPackage {
         return v;
     }
 
+    private static volatile boolean ivmELoaded;
+    private static java.lang.reflect.Method ivmEMethod;
+
+    /** 读取 InputViewModel.e()（键盘底部留白/安全区高度，px）；失败返回 -1。 */
+    private static int ivmBottomInset(android.view.View kb) {
+        try {
+            if (!ivmELoaded) {
+                ivmELoaded = true;
+                Class<?> ivm = Class.forName("com.bytedance.android.input.keyboard.areacontrol.InputViewModel", false,
+                        kb.getClass().getClassLoader());
+                java.lang.reflect.Method m = ivm.getDeclaredMethod("e");
+                m.setAccessible(true);
+                ivmEMethod = m;
+            }
+            if (ivmEMethod != null) {
+                Object o = ivmEMethod.invoke(null);
+                if (o instanceof Integer) {
+                    int v = (Integer) o;
+                    if (v >= 0 && v <= 300) return v;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return -1;
+    }
+
+    private static volatile long ivmProbeAt;
+
+    /** 临时诊断：记录 InputViewModel 实际键区高度/工具栏/candidate 值，任何一次键盘触摸都会打。 */
+    private static void probeIvm(android.view.View kb) {
+        long now = System.currentTimeMillis();
+        if (now - ivmProbeAt < 1200L) return;
+        ivmProbeAt = now;
+        try {
+            int kw = kb.getWidth(), kh = kb.getHeight();
+            android.util.DisplayMetrics dm = kb.getContext().getResources().getDisplayMetrics();
+            int[] loc = new int[2];
+            try { kb.getLocationOnScreen(loc); } catch (Throwable ignored) { }
+            android.view.ViewParent vp = kb.getParent();
+            StringBuilder dsb = new StringBuilder("kh=" + kh + " kw=" + kw
+                    + " dens=" + dm.density + " dpi=" + dm.densityDpi
+                    + " scr=" + dm.widthPixels + "x" + dm.heightPixels
+                    + " loc=" + loc[0] + "," + loc[1]
+                    + " par=" + (vp instanceof android.view.View ? (((android.view.View) vp).getWidth() + "x" + ((android.view.View) vp).getHeight()) : "null"));
+            try {
+                Class<?> ivm = Class.forName("com.bytedance.android.input.keyboard.areacontrol.InputViewModel", false,
+                        kb.getClass().getClassLoader());
+                for (String fn : new String[]{"v", "w", "i", "l", "a"}) {
+                    try {
+                        java.lang.reflect.Field ff = ivm.getField(fn);
+                        dsb.append(' ').append(fn).append('=').append(ff.getInt(null));
+                    } catch (Throwable ignored) { }
+                }
+                for (java.lang.reflect.Field ff : ivm.getDeclaredFields()) {
+                    try {
+                        if (!java.lang.reflect.Modifier.isStatic(ff.getModifiers())) continue;
+                        if (ff.getType() != int.class) continue;
+                        if (ff.getName().length() > 3) continue;
+                        ff.setAccessible(true);
+                        dsb.append(' ').append(ff.getName()).append('=').append(ff.getInt(null));
+                    } catch (Throwable ignored) { }
+                }
+                for (String mn : new String[]{"a", "c", "d", "h", "j", "e"}) {
+                    try {
+                        java.lang.reflect.Method mm = ivm.getDeclaredMethod(mn);
+                        mm.setAccessible(true);
+                        dsb.append(' ').append(mn).append("()=").append(mm.invoke(null));
+                    } catch (Throwable ignored) { }
+                }
+                try {
+                    java.lang.reflect.Method mi = ivm.getDeclaredMethod("i", boolean.class);
+                    mi.setAccessible(true);
+                    dsb.append(" i(false)=").append(mi.invoke(null, false));
+                } catch (Throwable ignored) { }
+            } catch (Throwable t) {
+                dsb.append(" IVMERR=").append(t);
+            }
+            HeLog.f("IVMD", dsb.toString());
+        } catch (Throwable t) {
+            HeLog.f("IVMD", "ERR=" + t);
+        }
+    }
+
     private static void applyOverlayNow() {
         try {
             int count = overlayShownCount;
@@ -2272,7 +2355,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   底排顶 = 0.745*h + 56，底 = h - 20（KeyboardView 内坐标）。
             // 覆盖键四周各多盖 3px，边沿/圆角都压住原键，避免从缝隙点到下面的键。
             int rowTop = (int) Math.round(kh * 0.745) + 56 - 3;
-            int rowBottom = kh - 20 + 3;
+            // 键盘底部留白随设备/全面屏形态不同（小米 480dpi e()=20，其他机型可能为 0），
+            // 取 InputViewModel.e()；读不到时按键盘高度等比回退到 20px@858。
+            int eInset = ivmBottomInset(kb);
+            float bottomPad = eInset >= 0 ? (float) eInset : (20f * kh / 858f);
+            int rowBottom = (int) Math.round(kh - bottomPad) + 3;
             int fullH = Math.max(48, rowBottom - rowTop);
             float cy = rowTop + fullH / 2f + 2.5f;
             // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
@@ -2290,30 +2377,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   默认/英文/五笔：高 149、下沿=rowBottom-1.5 → top=710.5、bottom=859.5
             //   九键：高 158、下沿=rowBottom-2.25 → top=700.75、bottom=858.75
             // 键盘高度调节改变 fullH 时，高度与下沿偏移都按 fullH/154 缩放，保持完整覆盖原键。
-            try {
-                Class<?> ivm = Class.forName("com.bytedance.android.input.keyboard.areacontrol.InputViewModel", false,
-                        kb.getClass().getClassLoader());
-                StringBuilder dsb = new StringBuilder("kh=" + kh + " kw=" + kw + " fullH=" + fullH);
-                for (String fn : new String[]{"v", "w", "i", "l", "a"}) {
-                    try {
-                        java.lang.reflect.Field ff = ivm.getField(fn);
-                        dsb.append(' ').append(fn).append('=').append(ff.getInt(null));
-                    } catch (Throwable ignored) { }
-                }
-                for (String mn : new String[]{"a", "c", "d", "h", "j", "e"}) {
-                    try {
-                        java.lang.reflect.Method mm = ivm.getDeclaredMethod(mn);
-                        mm.setAccessible(true);
-                        dsb.append(' ').append(mn).append("()=").append(mm.invoke(null));
-                    } catch (Throwable ignored) { }
-                }
-                try {
-                    java.lang.reflect.Method mi = ivm.getDeclaredMethod("i", boolean.class);
-                    mi.setAccessible(true);
-                    dsb.append(" i(false)=").append(mi.invoke(null, false));
-                } catch (Throwable ignored) { }
-                HeLog.throttled("IVMD", dsb.toString());
-            } catch (Throwable ignored) { }
+            probeIvm(kb);
             float vScale = fullH / 154f;
             // 截图实测校准（底排键视觉高度 bh）：
             //   最低 kh=700  fullH=108 → 原键高约110；旧等比 bh=104 顶边缺6px
@@ -2321,8 +2385,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   最高 kh=1305 fullH=263 → 原键高约257；旧等比 bh=254 顶边缺约3px
             // 在 fullH 108/154/263 三个实测点间线性插值，下沿公式保持不变（上下沿贴合）。
             float baseBh;
-            if (fullH <= 108f) {
-                baseBh = 110f;
+            if (fullH <= 84f) {
+                baseBh = 85f;
+            } else if (fullH <= 108f) {
+                baseBh = 85f + (fullH - 84f) * (110f - 85f) / (108f - 84f);
             } else if (fullH <= 154f) {
                 baseBh = 110f + (fullH - 108f) * (149f - 110f) / (154f - 108f);
             } else if (fullH <= 263f) {
