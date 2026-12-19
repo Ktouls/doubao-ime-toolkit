@@ -434,23 +434,6 @@ public final class DictManager {
         return new Row(code, 1, seq, word);
     }
 
-    /**
-     * 宇浩靈明等原始码表格式：`编码 词`（空格分隔，词在右；如 `rjmy 𭚟` / `b 部分`）。
-     * 仅在不是 `词 码`（Rime 空格写法，词含汉字）时生效，避免抢占 Rime 行。
-     */
-    private static Row parseSpaceCodeWordLine(String line, int seq) {
-        if (line == null || line.indexOf('\t') >= 0 || line.indexOf('=') >= 0 || line.indexOf(',') >= 0) return null;
-        int sp = line.indexOf(' ');
-        if (sp <= 0) return null;
-        String codeText = line.substring(0, sp).trim();
-        if (!looksLikeCode(codeText)) return null;
-        String word = line.substring(sp + 1).trim();
-        if (word.isEmpty() || isPlaceholderWord(word)) return null;
-        String code = normCode(codeText);
-        if (code.isEmpty() || code.length() > 32) return null;
-        return new Row(code, 1, seq, word);
-    }
-
     private static void parseTabLine(String line, int seq, ArrayList<Row> out) {
         String[] parts = line.split("\t");
         if (parts.length < 2) return;
@@ -573,7 +556,6 @@ public final class DictManager {
                 Row r = parseIniLine(t, i);
                 if (r == null) r = parseSogouLine(t, i);
                 if (r == null) r = parseSpaceRimeLine(t, i);
-                if (r == null) r = parseSpaceCodeWordLine(t, i);
                 if (r != null) out.add(r);
             }
         }
