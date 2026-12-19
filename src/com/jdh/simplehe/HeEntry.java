@@ -1209,24 +1209,39 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (mine != null && mine.length > 0) {
             try {
                 String[] full = DictManager.lookupBin(appCtx(), code);
-                if (full != null && full.length > mine.length) {
-                    int[] newIdx = new int[full.length];
-                    Arrays.fill(newIdx, -1);
-                    boolean[] used = new boolean[mine.length];
-                    for (int fi = 0; fi < full.length; fi++) {
-                        for (int mi = 0; mi < mine.length; mi++) {
-                            if (!used[mi] && mine[mi] != null && mine[mi].equals(full[fi])) {
-                                newIdx[fi] = (mineIdx != null && mi < mineIdx.length) ? mineIdx[mi] : -1;
-                                used[mi] = true;
+                if (full != null && full.length >= mine.length) {
+                    // 快照内候选可能被豆包常用语接口按字的 Unicode 重排（如 fhi: 㕍<婎<好
+                    // 变成 㕍,婎,好，而词表原序是 好,婎,㕍,𨾖）。快照没截断时也要按词库 bin
+                    // 的原序（导入词表行序/位次）重排；等长同序则不动。
+                    boolean sameOrder = (full.length == mine.length);
+                    if (sameOrder) {
+                        for (int fi = 0; fi < full.length; fi++) {
+                            if (mine[fi] == null || !mine[fi].equals(full[fi])) {
+                                sameOrder = false;
                                 break;
                             }
                         }
                     }
-                    if (cfgDebug) {
-                        HeLog.throttled("CPFILL", "码=" + code + " 快照" + mine.length + "→词库" + full.length);
+                    if (!sameOrder) {
+                        int[] newIdx = new int[full.length];
+                        Arrays.fill(newIdx, -1);
+                        boolean[] used = new boolean[mine.length];
+                        for (int fi = 0; fi < full.length; fi++) {
+                            for (int mi = 0; mi < mine.length; mi++) {
+                                if (!used[mi] && mine[mi] != null && mine[mi].equals(full[fi])) {
+                                    newIdx[fi] = (mineIdx != null && mi < mineIdx.length) ? mineIdx[mi] : -1;
+                                    used[mi] = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (cfgDebug) {
+                            HeLog.throttled("CPFILL", "码=" + code + " 快照" + mine.length + "→词库" + full.length
+                                    + (full.length == mine.length ? "（按词库原序重排）" : ""));
+                        }
+                        mine = full;
+                        mineIdx = newIdx;
                     }
-                    mine = full;
-                    mineIdx = newIdx;
                 }
             } catch (Throwable ignored) {
             }
