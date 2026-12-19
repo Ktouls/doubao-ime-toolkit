@@ -2290,6 +2290,30 @@ public final class HeEntry implements IXposedHookLoadPackage {
             //   默认/英文/五笔：高 149、下沿=rowBottom-1.5 → top=710.5、bottom=859.5
             //   九键：高 158、下沿=rowBottom-2.25 → top=700.75、bottom=858.75
             // 键盘高度调节改变 fullH 时，高度与下沿偏移都按 fullH/154 缩放，保持完整覆盖原键。
+            try {
+                Class<?> ivm = Class.forName("com.bytedance.android.input.keyboard.areacontrol.InputViewModel", false,
+                        kb.getClass().getClassLoader());
+                StringBuilder dsb = new StringBuilder("kh=" + kh + " kw=" + kw + " fullH=" + fullH);
+                for (String fn : new String[]{"v", "w", "i", "l", "a"}) {
+                    try {
+                        java.lang.reflect.Field ff = ivm.getField(fn);
+                        dsb.append(' ').append(fn).append('=').append(ff.getInt(null));
+                    } catch (Throwable ignored) { }
+                }
+                for (String mn : new String[]{"a", "c", "d", "h", "j", "e"}) {
+                    try {
+                        java.lang.reflect.Method mm = ivm.getDeclaredMethod(mn);
+                        mm.setAccessible(true);
+                        dsb.append(' ').append(mn).append("()=").append(mm.invoke(null));
+                    } catch (Throwable ignored) { }
+                }
+                try {
+                    java.lang.reflect.Method mi = ivm.getDeclaredMethod("i", boolean.class);
+                    mi.setAccessible(true);
+                    dsb.append(" i(false)=").append(mi.invoke(null, false));
+                } catch (Throwable ignored) { }
+                HeLog.throttled("IVMD", dsb.toString());
+            } catch (Throwable ignored) { }
             float vScale = fullH / 154f;
             // 截图实测校准（底排键视觉高度 bh）：
             //   最低 kh=700  fullH=108 → 原键高约110；旧等比 bh=104 顶边缺6px
