@@ -2358,7 +2358,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             // 底部留白：小米实测 kh 700~1305 恒为 20px（保持不变）；
             // 更矮的键盘（未校准，如他机 kh=527）按键盘高度等比缩小（527 → 约 12px）。
             float bottomPad = kh < 700 ? (20f * kh / 858f) : 20f;
-            int rowBottom = (int) Math.round(kh - bottomPad) + 3;
+            // 矮键盘（kh<700）实测覆盖键比原键偏下约 4px：去掉 3px 外扩，下沿与原键底齐平
+            int bottomEdge = kh < 700 ? 0 : 3;
+            int rowBottom = (int) Math.round(kh - bottomPad) + bottomEdge;
             int fullH = Math.max(48, rowBottom - rowTop);
             float cy = rowTop + fullH / 2f + 2.5f;
             // 按截图实测原键：公式高 fullH 比原键上下各多约4.5px（878 时原键 711.5..856.5，高146）；
