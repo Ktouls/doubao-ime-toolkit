@@ -86,6 +86,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile boolean cfgClickFix = true;
     private static volatile boolean cfgSpaceOverride = true;
     private static volatile boolean cfgDebug = true; // 日志版默认开启
+    /** 词辅：5 码（4 码双字词 + 第二字 1 个形码字母）时把匹配的词筛到前面；默认开，jdh_config 写 aux5=0 可关。 */
+    private static volatile boolean cfgAux5 = true;
     private static volatile int cfgMinExactLen = 1;
     private static volatile int cfgMaxTotal = 24;
     private static volatile long cfgSpaceTtlMs = 1500L;
@@ -190,7 +192,19 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 词辅：上一帧 4 码快照的豆包候选（豆包 5 码候选常会丢掉一些 4 码里有的词，如 wjmw 的「碗妹」） */
+    private static volatile String auxBaseCode = "";
+    private static volatile String[] auxBaseWords;
+    /** 4 码时豆包 mode=0 大列表（27格）的候选，也作为 5 码词辅的补充来源（如 李昱）。 */
+    private static volatile String[] auxBaseExtra;
+    /** 最近一次 mode=0 大列表快照的编码/候选（如 5 码时才有大列表：liyuv 27格里的「李昱」）。 */
+    private static volatile String auxBigCode;
+    private static volatile String[] auxBigWords;
+    private static volatile int[] auxBaseRt;
     private static volatile Paint lastPaint;
+    /** 豆包切到 mode=0 的「大列表」快照后：这段时间点击直接交还豆包原生处理（按它自己的列表上屏）。 */
+    private static volatile boolean auxNativeClick;
+    private static volatile int paintMode = -1;
 
     /** 本次点击待对齐：豆包会给出的词 → 用户看到的那一格。 */
     private static volatile String clickOrigin = "";
@@ -440,6 +454,44 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    private static volatile boolean aux5OnCached = true;
+    private static volatile long aux5OnMtime = -1;
+
+    /** 词辅开关（默认开），存应用 files 目录 jdh_aux5_on（跨 :Setting/主进程）。 */
+    private static boolean isAux5On() {
+        try {
+            android.content.Context c = appCtx();
+            if (c == null) return aux5OnCached;
+            java.io.File f = new java.io.File(c.getFilesDir(), "jdh_aux5_on");
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != aux5OnMtime) {
+                aux5OnMtime = mt;
+                if (mt == 0L) { aux5OnCached = true; return true; }
+                byte[] b = new byte[4];
+                int n;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) { n = in.read(b); }
+                aux5OnCached = n > 0 && b[0] == '1';
+            }
+            return aux5OnCached;
+        } catch (Throwable ignored) {
+            return aux5OnCached;
+        }
+    }
+
+    private static void setAux5On(android.content.Context ctx, boolean v) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "jdh_aux5_on");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(v ? '1' : '0');
+            }
+            aux5OnCached = v;
+            aux5OnMtime = f.lastModified();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static android.widget.TextView makeOverlayPill(android.content.Context ctx, boolean dark,
                                                            String text, float d) {
         android.widget.TextView tv = new android.widget.TextView(ctx);
@@ -613,6 +665,43 @@ public final class HeEntry implements IXposedHookLoadPackage {
                                 android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
 
+                        // 词辅开关行（4 码词 + 第 2 字 1 个形码 → 把匹配词筛到前面）
+                        android.widget.LinearLayout auxRow = new android.widget.LinearLayout(ctx);
+                        auxRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        auxRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        auxRow.setPadding(0, Math.round(10f * d), 0, 0);
+                        android.widget.LinearLayout auxCol = new android.widget.LinearLayout(ctx);
+                        auxCol.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        android.widget.TextView auxTitle = new android.widget.TextView(ctx);
+                        auxTitle.setText("词辅");
+                        auxTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+                        auxTitle.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
+                        auxCol.addView(auxTitle);
+                        android.widget.TextView auxSub = new android.widget.TextView(ctx);
+                        auxSub.setText("第 5 码补第二字一个形码，把匹配的词筛到前面。");
+                        auxSub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        auxSub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
+                        auxSub.setPadding(0, Math.round(3f * d), 0, 0);
+                        auxCol.addView(auxSub);
+                        auxRow.addView(auxCol, new android.widget.LinearLayout.LayoutParams(0,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                        final android.view.View auxSw = DictUi.makeToggleSwitch(ctx, isAux5On(), dark,
+                                new DictUi.OnToggle() {
+                                    @Override
+                                    public void onToggle(boolean isChecked) {
+                                        setAux5On(ctx, isChecked);
+                                    }
+                                });
+                        android.widget.LinearLayout.LayoutParams auxLp =
+                                new android.widget.LinearLayout.LayoutParams(
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        auxLp.leftMargin = Math.round(8f * d);
+                        auxRow.addView(auxSw, auxLp);
+                        card.addView(auxRow, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
                         int idx = parent.indexOfChild(anchor);
                         android.view.ViewGroup.LayoutParams alp = anchor.getLayoutParams();
                         if (parent instanceof android.widget.LinearLayout && alp instanceof android.widget.LinearLayout.LayoutParams) {
@@ -746,6 +835,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         cfgClickTtlMs = clampLong(conf.get("click_ttl_ms"), cfgClickTtlMs, 200, 5000);
         cfgStaleGuardMs = clampLong(conf.get("stale_guard_ms"), cfgStaleGuardMs, 0, 5000);
         cfgTypefaceCache = bool(conf.get("typeface_cache"), cfgTypefaceCache);
+        cfgAux5 = bool(conf.get("aux5"), cfgAux5);
     }
 
     private static boolean bool(String value, boolean fallback) {
@@ -1135,6 +1225,23 @@ public final class HeEntry implements IXposedHookLoadPackage {
         lastMode = (Integer) modeObj;
 
         String code = args[ARG_CODE] instanceof CharSequence ? args[ARG_CODE].toString() : "";
+        // 豆包会在双拼(3)快照之后对同一编码再发一帧 mode=0 的「大列表」快照（~27 格），
+        // 主候选栏/显示改由这帧决定，点击也用这帧的索引。这帧我们不合并、不覆盖状态，
+        // 只把后续点击交还豆包原生处理（避免我们按旧 10 格表取显示词而错位：点「俚语」上屏「手写找字」）。
+        if (lastMode != MODE_DOUBLE_SPELL && paintMode == MODE_DOUBLE_SPELL
+                && lastPaint != null && code.equals(lastPaint.code)) {
+            if (args[ARG_WORDS] instanceof String[]) {
+                String[] bw = (String[]) args[ARG_WORDS];
+                auxBigCode = code;
+                auxBigWords = bw.clone();
+                if (code.length() == 4) auxBaseExtra = bw.clone();
+            }
+            auxNativeClick = true;
+            hideOverlay();
+            if (cfgDebug) HeLog.throttled("SKIPMODE", "同码 mode=" + lastMode + " 快照，点击交还豆包 编码=" + code);
+            return;
+        }
+        auxNativeClick = false;
         String[] words = args[ARG_WORDS] instanceof String[] ? (String[]) args[ARG_WORDS] : null;
         if (code.isEmpty() || words == null || words.length == 0) {
             resetPartialSelection();
@@ -1200,6 +1307,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         // 空格与点击等全部沿用原版单字次选版（single-only）逻辑。
         int[] renderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
                 ? (int[]) args[ARG_RENDER_TYPE] : null;
+        if (code.length() == 4) {
+            auxBaseCode = code;
+            auxBaseWords = words.clone();
+            auxBaseRt = renderType == null ? null : renderType.clone();
+            auxBaseExtra = null;
+        }
         Object[] cp = extractCommonPhraseCandidates(words, renderType);
         String[] mine = cp == null ? null : (String[]) cp[0];
         int[] mineIdx = cp == null ? null : (int[]) cp[1];
@@ -1246,6 +1359,81 @@ public final class HeEntry implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
         }
+        // 词辅（只做 5 码：4 码双字词 + 第二字第 1 个形码字母；6 码及以上交给豆包/整句，不碰）。
+        // 语句里同样可能 4 码词+1 字母，但只把命中第二字形码的两字词提到前面，不改豆包其余候选。
+        if (cfgAux5 && code.length() == 5 && isAux5On()) {
+            String aux = code.substring(4);
+            ensureAuxShape();
+            java.util.ArrayList<String> ex = new java.util.ArrayList<>();
+            java.util.ArrayList<Integer> exI = new java.util.ArrayList<>();
+            for (int i = 0; i < words.length; i++) {
+                int rt = (renderType != null && i < renderType.length) ? renderType[i] : 0;
+                if (rt == RENDER_TYPE_COMMON_PHRASE || rt == 9) continue;
+                String w = words[i];
+                if (!auxShapeMatch(w, aux)) continue;
+                if (mine != null && containsWord(mine, mine.length, w)) continue;
+                if (ex.contains(w)) continue;
+                ex.add(w); exI.add(i);
+            }
+            // 豆包在 5 码快照里会丢掉 4 码候选中的一部分词（如 wjmw 的「碗妹」→ wjmwy 豆包没有了），
+            // 把上一帧 4 码的豆包候选也拿来按形码筛一遍（新增格 origIdx=-1，点击走上屏词对齐）。
+            try {
+                String bc = auxBaseCode;
+                String[] bw = auxBaseWords;
+                int[] br = auxBaseRt;
+                String[] bx = (bc != null && bc.length() == 4 && code.startsWith(bc)) ? auxBaseExtra : null;
+                if (bc != null && bc.length() == 4 && code.startsWith(bc) && bw != null) {
+                    for (int i = 0; i < bw.length; i++) {
+                        int rt = (br != null && i < br.length) ? br[i] : 0;
+                        if (rt == RENDER_TYPE_COMMON_PHRASE || rt == 9) continue;
+                        String w = bw[i];
+                        if (w == null || w.isEmpty() || !auxShapeMatch(w, aux)) continue;
+                        if (mine != null && containsWord(mine, mine.length, w)) continue;
+                        if (ex.contains(w)) continue;
+                        ex.add(w); exI.add(-1);
+                    }
+                }
+                if (bx != null) {
+                    for (int i = 0; i < bx.length; i++) {
+                        String w = bx[i];
+                        if (w == null || w.isEmpty() || !auxShapeMatch(w, aux)) continue;
+                        if (mine != null && containsWord(mine, mine.length, w)) continue;
+                        if (ex.contains(w)) continue;
+                        ex.add(w); exI.add(-1);
+                    }
+                }
+                // 5 码时才来的 mode=0 大列表（liyuv 的 27 格里有「李昱」）：同样纳入词辅筛选
+                String bgc = auxBigCode;
+                String[] bgw = auxBigWords;
+                if (bgc != null && bgw != null && bgc.startsWith(code.substring(0, 4))) {
+                    for (int i = 0; i < bgw.length; i++) {
+                        String w = bgw[i];
+                        if (w == null || w.isEmpty() || !auxShapeMatch(w, aux)) continue;
+                        if (mine != null && containsWord(mine, mine.length, w)) continue;
+                        if (ex.contains(w)) continue;
+                        ex.add(w); exI.add(-1);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!ex.isEmpty()) {
+                int base = mine == null ? 0 : mine.length;
+                String[] nm = new String[base + ex.size()];
+                int[] nidx = new int[base + ex.size()];
+                if (base > 0) {
+                    System.arraycopy(mine, 0, nm, 0, base);
+                    System.arraycopy(mineIdx, 0, nidx, 0, base);
+                }
+                for (int j = 0; j < ex.size(); j++) {
+                    nm[base + j] = ex.get(j);
+                    nidx[base + j] = exI.get(j);
+                }
+                if (cfgDebug) HeLog.f("AUXF", "编码=" + code + " 词辅" + (base > 0 ? "补" : "")
+                        + "豆包命中 " + ex.size() + " 个: " + joinList(nm, 8));
+                mine = nm;
+                mineIdx = nidx;
+            }
+        }
         if (mine == null || mine.length == 0) {
             clearExact();
             if (cfgDebug) probeLong(code);
@@ -1268,6 +1456,58 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     /** 常用语候选的渲染类型值（CandidateItemCommonPhraseView，native args[ARG_RENDER_TYPE]==8）。 */
     private static final int RENDER_TYPE_COMMON_PHRASE = 8;
+
+    // ---- 词辅（5/6 码辅助）：字 → 形码 表（assets/jdh_shape.tsv，来自简单鹤单字 4 码后两位） ----
+    private static volatile HashMap<Integer, String[]> auxShapeMap;
+    private static volatile boolean auxShapeTried;
+
+    private static void ensureAuxShape() {
+        if (auxShapeMap != null || auxShapeTried) return;
+        synchronized (HeEntry.class) {
+            if (auxShapeMap != null || auxShapeTried) return;
+            auxShapeTried = true;
+            HashMap<Integer, String[]> m = new HashMap<>(32768);
+            InputStream in = null;
+            try {
+                in = openAsset("assets/jdh_shape.tsv");
+                if (in != null) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8), 16384);
+                    String line;
+                    int n = 0;
+                    while ((line = r.readLine()) != null) {
+                        int tab = line.indexOf('\t');
+                        if (tab <= 0 || tab + 1 >= line.length()) continue;
+                        String k = line.substring(0, tab);
+                        if (k.isEmpty()) continue;
+                        m.put(k.codePointAt(0), line.substring(tab + 1).split(","));
+                        n++;
+                    }
+                    if (cfgDebug) HeLog.f("INIT", "词辅字形码表已加载 " + n + " 字");
+                }
+            } catch (Throwable t) {
+                if (cfgDebug) HeLog.f("ERR", "词辅字形码表加载失败: " + t);
+            } finally {
+                try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            }
+            auxShapeMap = m;
+        }
+    }
+
+    /** 两字词的第二个字，其形码是否以 aux 开头（aux=第5~6码的 1~2 个字母）。 */
+    private static boolean auxShapeMatch(String word, String aux) {
+        if (word == null || aux == null || aux.isEmpty()) return false;
+        if (word.codePointCount(0, word.length()) != 2) return false;
+        HashMap<Integer, String[]> m = auxShapeMap;
+        if (m == null) return false;
+        int c1 = word.codePointAt(0);
+        int cp2 = word.codePointAt(Character.charCount(c1));
+        String[] ss = m.get(cp2);
+        if (ss == null) return false;
+        for (String sh : ss) {
+            if (sh != null && sh.startsWith(aux)) return true;
+        }
+        return false;
+    }
 
     /**
      * [常用语接口] 从候选快照中挑出 native 常用语接口注入的虚拟常用语候选（渲染类型 8 的格），
@@ -1479,6 +1719,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
         lastPaint = new Paint(code, shown, own, ownStart, engineFirst, origIdx);
+        paintMode = lastMode;
         barCode = code;
         barWords = shown.clone();
         barOrigIdx = origIdx.clone();
@@ -2858,6 +3099,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         Object[] args = param.args;
         if (args == null || args.length < 7) return;
+        if (auxNativeClick) {
+            if (cfgDebug) HeLog.throttled("NATIVECLICK", "大列表态：点击交还豆包 index="
+                    + (args[1] instanceof Integer ? args[1] : "?"));
+            return;
+        }
 
         int index = args[1] instanceof Integer ? (Integer) args[1] : -1;
         String engineWord = args[3] instanceof String ? (String) args[3] : "";
@@ -3680,9 +3926,11 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static boolean shouldSpaceReplace(String origin, String engineFirst, String code) {
         String trimmed = origin.trim();
         if (trimmed.isEmpty()) return false;
-        if (engineFirst != null && !engineFirst.isEmpty()
-                && (origin.equals(engineFirst) || trimmed.equals(engineFirst))) {
-            return true;
+        if (engineFirst != null && !engineFirst.isEmpty()) {
+            if (origin.equals(engineFirst) || trimmed.equals(engineFirst)) return true;
+            // 分段\/整句：提交原文是「前缀 + 豆包首选」（如 上屏+错的 → 上屏错的），
+            // 不能把整段换成首选项（否则 上屏错的 -> 错得 丢前缀）。
+            if (trimmed.endsWith(engineFirst)) return false;
         }
         if (code != null && !code.isEmpty() && trimmed.equalsIgnoreCase(code)) {
             return true;
