@@ -662,6 +662,112 @@ public final class DictUi {
         }
     }
 
+    // ================= 飞键映射表编辑 =================
+
+    public interface AliasEditorListener {
+        void onSave(java.util.List<String[]> pairs);
+    }
+
+    public static void showAliasEditor(final android.content.Context ctx,
+                                       final java.util.List<String[]> pairs,
+                                       final AliasEditorListener listener) {
+        try {
+            final Context c = ctx.getApplicationContext();
+            final float d = c.getResources().getDisplayMetrics().density;
+            final boolean dark = isDark(c);
+            final FrameLayout[] ro = new FrameLayout[1];
+            LinearLayout card = dialogCard(c, d, dark, ro);
+
+            card.addView(dialogTitle(c, d, dark, "编辑飞键映射"));
+            card.addView(dialogBody(c, d, dark,
+                    "每行一条，格式：飞键编码=标准编码\n"
+                            + "例：\n"
+                            + "qo=qia\n"
+                            + "xo=xiu\n"
+                            + "# 以 # 开头的行会被忽略"));
+
+            final EditText et = new EditText(c);
+            et.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            et.setTypeface(android.graphics.Typeface.MONOSPACE);
+            et.setGravity(Gravity.TOP | Gravity.START);
+            et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            et.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
+            et.setHintTextColor(dark ? 0xFF6C6C70 : 0xFFB0B0B5);
+            et.setHint("qo=qia\nxo=xiu");
+
+            // 加载现有映射
+            StringBuilder sb = new StringBuilder();
+            if (pairs != null) {
+                for (String[] pair : pairs) {
+                    if (pair != null && pair.length >= 2) {
+                        sb.append(pair[0]).append('=').append(pair[1]).append('\n');
+                    }
+                }
+            }
+            et.setText(sb.toString());
+
+            GradientDrawable ebg = new GradientDrawable();
+            ebg.setColor(dark ? 0xFF2C2C2E : 0xFFF5F5F5);
+            ebg.setCornerRadius(14f * d);
+            et.setBackground(ebg);
+            int ep = Math.round(12f * d);
+            et.setPadding(ep, ep, ep, ep);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, Math.round(210f * d));
+            elp.topMargin = Math.round(14f * d);
+            card.addView(et, elp);
+
+            final int gray = dark ? 0xFF8E8E93 : 0xFF8A8A8A;
+            final Dialog[] holder = new Dialog[1];
+            TextView cancel = dialogButton(c, d, "取消", gray, false);
+            TextView save = dialogButton(c, d, "保存", dark ? 0xFF6F89F8 : 0xFF4D6DF6, true);
+            cancel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (holder[0] != null) holder[0].dismiss();
+                }
+            });
+            save.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String text = et.getText().toString();
+                    java.util.List<String[]> result = new java.util.ArrayList<>();
+                    boolean error = false;
+                    for (String line : text.split("\n")) {
+                        line = line.trim();
+                        if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+                        int eq = line.indexOf('=');
+                        if (eq <= 0 || eq + 1 >= line.length()) {
+                            toastStatic("格式错误：该行缺少 = 或字段为空\n" + line);
+                            error = true;
+                            break;
+                        }
+                        String alias = line.substring(0, eq).trim();
+                        String std = line.substring(eq + 1).trim();
+                        if (alias.isEmpty() || std.isEmpty()) {
+                            toastStatic("格式错误：编码为空\n" + line);
+                            error = true;
+                            break;
+                        }
+                        result.add(new String[]{alias, std});
+                    }
+                    if (error) return;
+                    if (holder[0] != null) holder[0].dismiss();
+                    if (listener != null) listener.onSave(result);
+                }
+            });
+            addButtonsRow(c, d, card, cancel, save);
+            Dialog dialog = makeDialog(c, ro[0]);
+            holder[0] = dialog;
+            showDialogSized(dialog);
+        } catch (Throwable t) {
+            HeLog.f("ERR", "打开飞键映射编辑对话框失败: " + t);
+            toastStatic("打开编辑界面失败：" + t.getMessage());
+        }
+    }
+
     private static byte[] readAll(InputStream in) throws Exception {
         ByteArrayOutputStream bo = new ByteArrayOutputStream(256 * 1024);
         byte[] buf = new byte[64 * 1024];

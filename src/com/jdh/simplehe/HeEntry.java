@@ -88,6 +88,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile boolean cfgDebug = true; // 日志版默认开启
     /** 词辅：5 码（4 码双字词 + 第二字 1 个形码字母）时把匹配的词筛到前面；默认开，jdh_config 写 aux5=0 可关。 */
     private static volatile boolean cfgAux5 = true;
+    /** 飞键（音节级别名重映射）：打飞键编码（如 qo）时，用标准编码（qia）查词库候选注入，豆包原生候选顺延。默认关，存 jdh_alias_on。 */
+    private static volatile boolean cfgAlias = false;
     private static volatile int cfgMinExactLen = 1;
     private static volatile int cfgMaxTotal = 24;
     private static volatile long cfgSpaceTtlMs = 1500L;
@@ -478,6 +480,154 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** 飞键开关（默认关），存应用 files 目录 jdh_alias_on（跨 :Setting/主进程）。 */
+    private static volatile boolean aliasOnCached = false;
+    private static volatile long aliasOnMtime = -1;
+
+    private static boolean isAliasEnabled() {
+        try {
+            android.content.Context c = appCtx();
+            if (c == null) return aliasOnCached;
+            java.io.File f = new java.io.File(c.getFilesDir(), "jdh_alias_on");
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != aliasOnMtime) {
+                aliasOnMtime = mt;
+                if (mt == 0L) { aliasOnCached = false; return false; }
+                byte[] b = new byte[4];
+                int n;
+                try (java.io.FileInputStream in = new java.io.FileInputStream(f)) { n = in.read(b); }
+                aliasOnCached = n > 0 && b[0] == '1';
+            }
+            return aliasOnCached;
+        } catch (Throwable ignored) {
+            return aliasOnCached;
+        }
+    }
+
+    private static void setAliasEnabled(android.content.Context ctx, boolean v) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), "jdh_alias_on");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(v ? '1' : '0');
+            }
+            aliasOnCached = v;
+            aliasOnMtime = f.lastModified();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 飞键映射表文件名。 */
+    private static final String ALIAS_FILE = "jdh_alias.txt";
+
+    /** 飞键映射表缓存。格式：每行 飞键编码=标准编码，如 qo=qia。空表返回空 Map。 */
+    private static volatile java.util.HashMap<String, String> aliasMap;
+    private static volatile long aliasMapMtime = -1;
+
+    /** 查询飞键映射：飞键编码 -> 标准编码。未命中返回 null。 */
+    private static String aliasStdCode(android.content.Context ctx, String aliasCode) {
+        try {
+            if (ctx == null) return null;
+            if (!isAliasEnabled()) return null;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), ALIAS_FILE);
+            long mt = f.exists() ? f.lastModified() : 0L;
+            if (mt != aliasMapMtime) {
+                aliasMapMtime = mt;
+                aliasMap = loadAliasMap(f);
+            }
+            if (aliasMap == null) return null;
+            String std = aliasMap.get(aliasCode);
+            return (std != null && !std.isEmpty()) ? std : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static java.util.HashMap<String, String> loadAliasMap(java.io.File f) {
+        java.util.HashMap<String, String> m = new java.util.HashMap<>();
+        try {
+            if (!f.exists() || f.length() == 0) return m;
+            byte[] b;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                b = readAllBytes(in);
+            }
+            if (b == null) return m;
+            String txt = new String(b, java.nio.charset.StandardCharsets.UTF_8);
+            for (String line : txt.split("\n")) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+                int eq = line.indexOf('=');
+                if (eq <= 0 || eq + 1 >= line.length()) continue;
+                String alias = line.substring(0, eq).trim().toLowerCase();
+                String std = line.substring(eq + 1).trim().toLowerCase();
+                if (alias.isEmpty() || std.isEmpty()) continue;
+                // 只接受纯字母/数字/单引号/空格的编码
+                if (!isTypingCode(alias) || !isTypingCode(std)) continue;
+                m.put(alias, std);
+            }
+        } catch (Throwable ignored) {
+        }
+        return m;
+    }
+
+    private static byte[] readAllBytes(java.io.InputStream in) {
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 写入飞键映射表（每行 飞键编码=标准编码）。 */
+    public static void setAliasMap(android.content.Context ctx, java.util.List<String[]> pairs) {
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null || pairs == null) return;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), ALIAS_FILE);
+            StringBuilder sb = new StringBuilder();
+            for (String[] pair : pairs) {
+                if (pair == null || pair.length < 2) continue;
+                sb.append(pair[0].trim().toLowerCase()).append('=').append(pair[1].trim().toLowerCase()).append('\n');
+            }
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                out.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            aliasMapMtime = -1;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 读取飞键映射表（供设置页展示）。 */
+    public static java.util.List<String[]> getAliasMap(android.content.Context ctx) {
+        java.util.List<String[]> list = new java.util.ArrayList<>();
+        try {
+            if (ctx == null) ctx = appCtx();
+            if (ctx == null) return list;
+            java.io.File f = new java.io.File(ctx.getFilesDir(), ALIAS_FILE);
+            if (!f.exists() || f.length() == 0) return list;
+            byte[] b;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                b = readAllBytes(in);
+            }
+            if (b == null) return list;
+            String txt = new String(b, java.nio.charset.StandardCharsets.UTF_8);
+            for (String line : txt.split("\n")) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+                int eq = line.indexOf('=');
+                if (eq <= 0 || eq + 1 >= line.length()) continue;
+                list.add(new String[]{line.substring(0, eq).trim(), line.substring(eq + 1).trim()});
+            }
+        } catch (Throwable ignored) {
+        }
+        return list;
+    }
+
     private static void setAux5On(android.content.Context ctx, boolean v) {
         try {
             if (ctx == null) ctx = appCtx();
@@ -699,6 +849,82 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         auxLp.leftMargin = Math.round(8f * d);
                         auxRow.addView(auxSw, auxLp);
                         card.addView(auxRow, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                        // 飞键开关行 + 编辑映射表
+                        android.widget.LinearLayout aliasRow = new android.widget.LinearLayout(ctx);
+                        aliasRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        aliasRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        aliasRow.setPadding(0, Math.round(10f * d), 0, 0);
+                        android.widget.LinearLayout aliasCol = new android.widget.LinearLayout(ctx);
+                        aliasCol.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        android.widget.TextView aliasTitle = new android.widget.TextView(ctx);
+                        aliasTitle.setText("飞键");
+                        aliasTitle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+                        aliasTitle.setTextColor(dark ? 0xFFEDEDED : 0xFF1A1A1A);
+                        aliasCol.addView(aliasTitle);
+                        android.widget.TextView aliasSub = new android.widget.TextView(ctx);
+                        aliasSub.setText("给音节加等价编码，两种打法都出同一个字。");
+                        aliasSub.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        aliasSub.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
+                        aliasSub.setPadding(0, Math.round(3f * d), 0, 0);
+                        aliasCol.addView(aliasSub);
+                        aliasRow.addView(aliasCol, new android.widget.LinearLayout.LayoutParams(0,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                        final android.view.View aliasSw = DictUi.makeToggleSwitch(ctx, isAliasEnabled(), dark,
+                                new DictUi.OnToggle() {
+                                    @Override
+                                    public void onToggle(boolean isChecked) {
+                                        setAliasEnabled(ctx, isChecked);
+                                    }
+                                });
+                        android.widget.LinearLayout.LayoutParams aliasSwLp =
+                                new android.widget.LinearLayout.LayoutParams(
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                        aliasSwLp.leftMargin = Math.round(8f * d);
+                        aliasRow.addView(aliasSw, aliasSwLp);
+                        card.addView(aliasRow, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                        // 飞键映射表编辑行
+                        android.widget.LinearLayout aliasEditRow = new android.widget.LinearLayout(ctx);
+                        aliasEditRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                        aliasEditRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                        aliasEditRow.setPadding(0, Math.round(6f * d), 0, 0);
+                        android.widget.TextView aliasEditLabel = new android.widget.TextView(ctx);
+                        aliasEditLabel.setText("编辑映射：");
+                        aliasEditLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12);
+                        aliasEditLabel.setTextColor(dark ? 0xFF8E8E93 : 0xFF8A8A8A);
+                        aliasEditRow.addView(aliasEditLabel);
+                        android.widget.TextView aliasEditBtn = new android.widget.TextView(ctx);
+                        aliasEditBtn.setText("飞键映射表");
+                        aliasEditBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13);
+                        aliasEditBtn.setTextColor(dark ? 0xFF6F89F8 : 0xFF4D6DF6);
+                        aliasEditBtn.setClickable(true);
+                        aliasEditBtn.setPadding(Math.round(10f * d), Math.round(6f * d), Math.round(10f * d), Math.round(6f * d));
+                        android.graphics.drawable.GradientDrawable aliasEditBg = new android.graphics.drawable.GradientDrawable();
+                        aliasEditBg.setCornerRadius(8f * d);
+                        aliasEditBg.setColor(dark ? 0xFF2C2C2E : 0xFFF0F0F2);
+                        aliasEditBtn.setBackground(aliasEditBg);
+                        aliasEditBtn.setOnClickListener(new android.view.View.OnClickListener() {
+                            @Override
+                            public void onClick(android.view.View v) {
+                                DictUi.showAliasEditor(ctx, getAliasMap(ctx), new DictUi.AliasEditorListener() {
+                                    @Override
+                                    public void onSave(java.util.List<String[]> pairs) {
+                                        setAliasMap(ctx, pairs);
+                                        HeLog.f("INIT", "飞键映射表已保存 " + (pairs == null ? 0 : pairs.size()) + " 条");
+                                    }
+                                });
+                            }
+                        });
+                        aliasEditRow.addView(aliasEditBtn, new android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+                        card.addView(aliasEditRow, new android.widget.LinearLayout.LayoutParams(
                                 android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
                                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1281,6 +1507,33 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
+        // === 飞键（音节级别名重映射）===
+        // 编码命中飞键映射（如 qo->qia）时，用标准编码查词库候选注入为 mine，
+        // 豆包原生候选顺延（增加而非删除）。只在词库模式 + 中文双拼态生效。
+        String[] mine = null;
+        int[] mineIdx = null;
+        boolean aliasApplied = false;
+        if (dictMode && lastMode == MODE_DOUBLE_SPELL) {
+            String aliasStd = aliasStdCode(appCtx(), code);
+            if (aliasStd != null && !aliasStd.equals(code)) {
+                try {
+                    String[] aliasCands = DictManager.lookupBin(appCtx(), aliasStd);
+                    if (aliasCands != null && aliasCands.length > 0) {
+                        mine = aliasCands.clone();
+                        int[] aIdx = new int[aliasCands.length];
+                        Arrays.fill(aIdx, -1);
+                        mineIdx = aIdx;
+                        aliasApplied = true;
+                        if (cfgDebug) {
+                            HeLog.throttled("ALIAS", "飞键 " + code + "->" + aliasStd + " 注入"
+                                    + aliasCands.length + "格");
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
             if (code.length() < clickedCodeLen) {
@@ -1313,9 +1566,15 @@ public final class HeEntry implements IXposedHookLoadPackage {
             auxBaseRt = renderType == null ? null : renderType.clone();
             auxBaseExtra = null;
         }
-        Object[] cp = extractCommonPhraseCandidates(words, renderType);
-        String[] mine = cp == null ? null : (String[]) cp[0];
-        int[] mineIdx = cp == null ? null : (int[]) cp[1];
+        if (aliasApplied) {
+            // 飞键已注入 mine，跳过常用语候选提取（飞键候选来自标准编码词库）
+            mine = null;
+            mineIdx = null;
+        } else {
+            Object[] cp = extractCommonPhraseCandidates(words, renderType);
+            mine = cp == null ? null : (String[]) cp[0];
+            mineIdx = cp == null ? null : (int[]) cp[1];
+        }
         // [补全] 原生候选快照最多带回 10 格，常用语候选多时末尾会被截断
         // （如 ofyu 的 ①..⑩ 只剩 ①..⑧）。用生成的词库 bin 补全该码完整候选：
         // 快照里有的格保留原下标，缺失格 origIdx=-1（点击走原版注入格借槽位+对齐）。
