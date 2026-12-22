@@ -2,6 +2,7 @@ package com.jdh.simplehe;
 
 import android.content.Context;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -9,6 +10,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -35,7 +37,7 @@ public final class DictManager {
     public static final String FILE_STATE = "jdh_dict_state";
     public static final String FILE_MODE = "jdh_dict_mode"; // "single|v2"=四码单字次选让位；"full|v2"=词表原顺序（完整首选）
     /** 词库整理规则版本：解析/过滤逻辑变更时递增，触发旧 bin 重建。 */
-    private static final String DICT_VER = "v2";
+    private static final String DICT_VER = "v4";
 
     private DictManager() {
     }
@@ -342,6 +344,7 @@ public final class DictManager {
         int totalWords = 0;
         for (ArrayList<String> l : map.values()) totalWords += l.size();
 
+        int aux5Added = mergeAux5(map);
         int customApplied = 0;
         File cf = file(ctx, FILE_CUSTOM);
         if (cf.exists() && cf.length() > 0) {
@@ -361,6 +364,47 @@ public final class DictManager {
         writeAll(file(ctx, FILE_STATE), state.getBytes(StandardCharsets.UTF_8));
         return (singleMode ? "已按单字次选整理" : "按词表原顺序") + "｜码 " + fmt(map.size()) + " / 候选 "
                 + fmt(totalAfter) + (customApplied > 0 ? "（含自定义 " + customApplied + " 条）" : "");
+    }
+
+    /** 词辅表：4码双字词 + 第二字形码（1~2字母），作为额外 5/6 码 key 并入词库，交给 native 常用语接口返回。 */
+    private static final String AUX5_ASSET = "assets/jdh_aux5.tsv";
+
+    private static int mergeAux5(TreeMap<String, ArrayList<String>> map) {
+        int added = 0;
+        InputStream in = null;
+        try {
+            in = HeEntry.openAsset(AUX5_ASSET);
+            if (in == null) return 0;
+            BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8), 16384);
+            String line;
+            while ((line = r.readLine()) != null) {
+                int tab = line.indexOf('\t');
+                if (tab <= 1 || tab + 1 >= line.length()) continue;
+                String key = line.substring(0, tab).trim();
+                if (key.isEmpty() || key.length() > 8) continue;
+                String rest = line.substring(tab + 1);
+                ArrayList<String> l = map.get(key);
+                if (l == null) {
+                    l = new ArrayList<>();
+                    map.put(key, l);
+                }
+                int p = 0, n = rest.length();
+                while (p < n) {
+                    int sp = rest.indexOf(' ', p);
+                    if (sp < 0) sp = n;
+                    if (sp > p) {
+                        String w = rest.substring(p, sp);
+                        if (!l.contains(w)) { l.add(w); added++; }
+                    }
+                    p = sp + 1;
+                }
+            }
+        } catch (Throwable t) {
+            // 词辅表缺失或读失败：不影响正常词库
+        } finally {
+            try { if (in != null) in.close(); } catch (Throwable ignored) {}
+        }
+        return added;
     }
 
     // ================= 解析 =================
