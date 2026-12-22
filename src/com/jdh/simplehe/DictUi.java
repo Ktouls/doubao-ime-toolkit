@@ -672,7 +672,10 @@ public final class DictUi {
                                        final java.util.List<String[]> pairs,
                                        final AliasEditorListener listener) {
         try {
-            final Context c = ctx.getApplicationContext();
+            // 必须用 Activity 建 Dialog（Application context 没有 window token，
+            // 会报 Unable to add window -- token null is not valid）。
+            Activity aliasAct = findActivity(ctx);
+            final Context c = aliasAct != null ? aliasAct : ctx;
             final float d = c.getResources().getDisplayMetrics().density;
             final boolean dark = isDark(c);
             final FrameLayout[] ro = new FrameLayout[1];

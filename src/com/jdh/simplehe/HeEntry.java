@@ -687,6 +687,38 @@ public final class HeEntry implements IXposedHookLoadPackage {
     }
 
     /** 在豆包输入法「设置-关于」版本项下面插入一张原生卡片样式的「覆盖键 23 互换」开关。 */
+    /** 把关于页标题栏下面的内容 LinearLayout 包进 ScrollView，让插入卡片后可上下滑。 */
+    private static void ensureAboutScrollable(final android.view.View root,
+                                              final android.content.Context ctx) {
+        try {
+            if (!(root instanceof android.view.ViewGroup)) return;
+            android.view.ViewGroup rg = (android.view.ViewGroup) root;
+            if (rg.getChildCount() < 2) return;
+            android.view.View child1 = rg.getChildAt(1);
+            if (child1 instanceof android.widget.ScrollView) return;
+            if (!(child1 instanceof android.view.ViewGroup)) return;
+            android.widget.ScrollView sv = new android.widget.ScrollView(ctx);
+            sv.setTag("jdh_about_scroll");
+            sv.setFillViewport(true);
+            sv.setClipToPadding(false);
+            android.view.ViewGroup.LayoutParams olp = child1.getLayoutParams();
+            if (olp instanceof android.widget.LinearLayout.LayoutParams) {
+                olp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+            }
+            rg.removeViewAt(1);
+            sv.addView(child1, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            android.widget.LinearLayout.LayoutParams slp = new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0);
+            slp.weight = 1f;
+            rg.addView(sv, 1, slp);
+            HeLog.f("ABOUT", "已给关于页内容包上 ScrollView");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "关于页包 ScrollView 失败: " + t);
+        }
+    }
+
     private static void hookAboutSwapSetting(final ClassLoader loader) {
         try {
             Class<?> af = Class.forName("com.bytedance.android.input.fragment.settings.AboutFragment", false, loader);
@@ -699,6 +731,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         if (!(r instanceof android.view.View)) return;
                         final android.view.View root = (android.view.View) r;
                         final android.content.Context ctx = root.getContext();
+                        // 关于页根布局是 match_parent 的垂直 LinearLayout（无 ScrollView），
+                        // 插入卡片后内容超出屏幕无法滚动、底部按钮被裁切/挤压。
+                        // 把标题栏下面的内容容器包进 ScrollView。
+                        ensureAboutScrollable(root, ctx);
                         android.view.View anchor = root.findViewById(2131362542);
                         if (anchor == null) anchor = findVersionItem(root);
                         if (anchor == null || !(anchor.getParent() instanceof android.view.ViewGroup)) return;
