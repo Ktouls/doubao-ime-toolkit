@@ -544,6 +544,31 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 飞键整串合成：当 code 的每 2 字母都是一个飞键音节时，逐音节查词库首选并拼接成句子候选。
+     * 例：qoqoqo -> 恰恰恰。任一音节非飞键或词库查不到则返回 null（不介入）。
+     */
+    private static String composeAliasSentence(String code) {
+        try {
+            if (code == null || code.length() < 4 || (code.length() & 1) != 0) return null;
+            android.content.Context ctx = appCtx();
+            if (ctx == null) return null;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < code.length(); i += 2) {
+                String syl = code.substring(i, i + 2);
+                if (aliasStdCode(ctx, syl) == null) return null;
+                String[] cands = DictManager.lookupBin(ctx, syl);
+                if (cands == null || cands.length == 0) return null;
+                String w = cands[0];
+                if (w == null || w.isEmpty()) return null;
+                sb.append(w);
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static java.util.HashMap<String, String> loadAliasMap(java.io.File f) {
         java.util.HashMap<String, String> m = new java.util.HashMap<>();
         try {
@@ -1543,32 +1568,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return;
         }
 
-        // === 飞键（音节级别名重映射）===
-        // 编码命中飞键映射（如 qo->qia）时，用标准编码查词库候选注入为 mine，
-        // 豆包原生候选顺延（增加而非删除）。只在词库模式 + 中文双拼态生效。
         String[] mine = null;
         int[] mineIdx = null;
         boolean aliasApplied = false;
-        if (dictMode && lastMode == MODE_DOUBLE_SPELL) {
-            String aliasStd = aliasStdCode(appCtx(), code);
-            if (aliasStd != null && !aliasStd.equals(code)) {
-                try {
-                    String[] aliasCands = DictManager.lookupBin(appCtx(), aliasStd);
-                    if (aliasCands != null && aliasCands.length > 0) {
-                        mine = aliasCands.clone();
-                        int[] aIdx = new int[aliasCands.length];
-                        Arrays.fill(aIdx, -1);
-                        mineIdx = aIdx;
-                        aliasApplied = true;
-                        if (cfgDebug) {
-                            HeLog.throttled("ALIAS", "飞键 " + code + "->" + aliasStd + " 注入"
-                                    + aliasCands.length + "格");
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        }
 
         // 点击候选后若未触发上屏且编码变短，判定为分段选词（如长句选完前半段后的剩余尾段），全程交还豆包
         if (pendingPartialClick) {
@@ -1602,15 +1604,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
             auxBaseRt = renderType == null ? null : renderType.clone();
             auxBaseExtra = null;
         }
-        if (aliasApplied) {
-            // 飞键已注入 mine，跳过常用语候选提取（飞键候选来自标准编码词库）
-            mine = null;
-            mineIdx = null;
-        } else {
-            Object[] cp = extractCommonPhraseCandidates(words, renderType);
-            mine = cp == null ? null : (String[]) cp[0];
-            mineIdx = cp == null ? null : (int[]) cp[1];
-        }
+        Object[] cp = extractCommonPhraseCandidates(words, renderType);
+        mine = cp == null ? null : (String[]) cp[0];
+        mineIdx = cp == null ? null : (int[]) cp[1];
         // [补全] 原生候选快照最多带回 10 格，常用语候选多时末尾会被截断
         // （如 ofyu 的 ①..⑩ 只剩 ①..⑧）。用生成的词库 bin 补全该码完整候选：
         // 快照里有的格保留原下标，缺失格 origIdx=-1（点击走原版注入格借槽位+对齐）。
@@ -1727,6 +1723,17 @@ public final class HeEntry implements IXposedHookLoadPackage {
                         + "豆包命中 " + ex.size() + " 个: " + joinList(nm, 8));
                 mine = nm;
                 mineIdx = nidx;
+            }
+        }
+        // 飞键整串合成：整串都是飞键音节（如 qoqoqo）时，按音节取词库首选拼成句子候选。
+        // 词库只到 4 码，6 码以上 豆包 双拼不认识飞键、会交还豆包出怪候选。
+        if ((mine == null || mine.length == 0) && dictMode && lastMode == MODE_DOUBLE_SPELL) {
+            String composed = composeAliasSentence(code);
+            if (composed != null) {
+                mine = new String[]{composed};
+                mineIdx = new int[]{-1};
+                aliasApplied = true;
+                if (cfgDebug) HeLog.f("ALIAS", "飞键合成 " + code + " -> " + composed);
             }
         }
         if (mine == null || mine.length == 0) {
