@@ -2476,8 +2476,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
         int v = 0;
         try {
             if (ctx != null) {
-                // R.string.xxx_number_symbol_key_style（1.5.10 固定 id）
-                String key = ctx.getString(2131821261);
+                // R.string.key26_number_symbol_key_style（按名称动态取，避免版本间 id 变化：1.5.10=2131821261，1.5.11=2131821263）
+                int keyRes = ctx.getResources().getIdentifier(
+                        "key26_number_symbol_key_style", "string", ctx.getPackageName());
+                String key = ctx.getString(keyRes != 0 ? keyRes : 2131821261);
                 Class<?> sc = Class.forName("com.bytedance.android.input.common.SettingsConfigNext", false, ctx.getClassLoader());
                 Method d = sc.getDeclaredMethod("d", String.class);
                 d.setAccessible(true);
