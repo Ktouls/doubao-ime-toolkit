@@ -1,5 +1,5 @@
 /* jdhcp.c - read-only virtual common phrase lookup hook for Doubao IME 1.5.10
- * Hooks libshell CommonPhraseDict lookups (base+0x6be47c, base+0x6be654)
+ * Hooks libshell CommonPhraseDict lookups (1.5.11: base+0x6d73f8, base+0x6d75d0; 1.5.10: 0x6be47c, 0x6be654)
  * and appends virtual CommonPhraseRecord items from a binary dict file.
  * No persistence, no sync.
  */
@@ -353,8 +353,13 @@ long Java_com_jdh_simplehe_CpNative_initNative(void *env, void *cls) {
     u64 base = find_libshell_base();
     if (!base) { logmsg("[JDHCP] libshell_base not found"); return 0; }
     logkvhex("libshell_base", base);
-    u64 f1 = base + 0x6be47cUL;
-    u64 f2 = base + 0x6be654UL;
+    /* 1.5.11 偏移；若不匹配则回退到 1.5.10 偏移（同一份 so 兼容两版） */
+    u64 f1 = base + 0x6d73f8UL;
+    u64 f2 = base + 0x6d75d0UL;
+    if (*(u32 *)f1 != 0xd10183ffU || *(u32 *)f2 != 0xd10183ffU) {
+        f1 = base + 0x6be47cUL;
+        f2 = base + 0x6be654UL;
+    }
     u32 orig1 = *(u32 *)f1;
     if (orig1 != 0xd10183ffU) { logkvhex("bad_sig1", orig1); return 0; }
     if (*(u32 *)f2 != 0xd10183ffU) { logmsg("[JDHCP] bad sig2"); return 0; }
